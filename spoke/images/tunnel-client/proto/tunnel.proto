@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package openspoke.tunnel.v1;
+
+option go_package = "github.com/OpenSpoke/openspoke-tunnel-client/proto;tunnelpb";
+
+// docs/handoff/tunnel-protocol.md を単一の真実源とする。
+// tunnel-server/proto/tunnel.proto と手動で同期する (Phase 1)。
+// Phase 2 以降で共有パッケージ化を検討する。
+
+service Tunnel {
+  rpc Connect(stream ClientFrame) returns (stream ServerFrame);
+}
+
+message ServerFrame {
+  uint64 stream_id = 1;
+  oneof kind {
+    HandshakeChallenge challenge = 10;
+    OpenStream open = 20;
+    Data data = 21;
+    CloseStream close = 22;
+    Ping ping = 30;
+    // Phase 1 (アプリケーションスポーク): hub kernel からの HTTP 応答。
+    // 元の HttpRequest と同じ stream_id で返る。
+    HttpResponse http_response = 40;
+  }
+}
+
+message ClientFrame {
+  uint64 stream_id = 1;
+  oneof kind {
+    HandshakeResponse handshake = 10;
+    Data data = 21;
+    CloseStream close = 22;
+    Pong pong = 30;
+    // Phase 1 (アプリケーションスポーク、 SPOKE_ID が "app-" 接頭辞):
+    // hub kernel を叩く 1 回分の HTTP 要求。 stream_id は spoke 側で発番し、
+    // hub 側から返る HttpResponse と対応付ける。
+    HttpRequest http_request = 40;
+  }
+}
+
+message HandshakeChallenge {
+  bytes nonce = 1;
+  int64 issued_at = 2;
+}
+
+message HandshakeResponse {
+  string spoke_id = 1;
+  bytes signature = 2;
+  string tunnel_client_ver = 3;
+}
+
+message OpenStream {
+  string protocol = 1;
+  string target = 2;
+}
+
+message Data { bytes payload = 1; }
+message CloseStream { bool half = 1; string reason = 2; }
+message Ping { int64 sent_at = 1; }
+message Pong { int64 sent_at = 1; }
+
+// アプリケーションスポークが hub kernel を叩く 1 回分の HTTP 要求。
+// tunnel-server 側で host は固定され、 method と path のみ spoke から伝える。
+message HttpRequest {
+  string method = 1;                   // GET / POST / PUT / DELETE 等
+  string path = 2;                     // "/core/orchestrator/triage" 等
+  map<string, string> headers = 3;     // Content-Type 等
+  bytes body = 4;
+}
+
+// hub kernel の応答。 判定拒否も HttpResponse で 403 として返る。
+message HttpResponse {
+  uint32 status = 1;                   // 200 / 403 / 502 等
+  map<string, string> headers = 2;
+  bytes body = 3;
+}

@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tunnel-server
+  namespace: mcp
+  labels:
+    app: tunnel-server
+spec:
+  type: ClusterIP
+  selector:
+    app: tunnel-server
+  ports:
+    # gRPC 受け口 (Ingress 経由で hub.example.com から到達)
+    - name: grpc
+      port: 8080
+      targetPort: grpc
+      protocol: TCP
+    # Prometheus metrics
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+    # per-spoke reverse listen port。
+    # ハブ内 cluster_* が
+    # tunnel-server.mcp.svc.cluster.local:10001 に dial すると、
+    # 逆流して spoke-9002 側の mcp-company1:8000 に届く。
+    # 新規 spoke 追加ごとに 10002, 10003, ... を追記する。
+    # targetPort は数値で指定する必要がある: containerPort の name 参照
+    # (targetPort: spoke-9002) だと kube-proxy の iptables rule 生成が
+    # 正しく動かず、Service 経由の接続が timeout する
+    # (2026-08-06 実測、Pod IP 直接は動くが Service 経由が動かない現象)。
+    - name: spoke-9002
+      port: 10001
+      targetPort: 10001
+      protocol: TCP
+    - name: spoke-9002-api
+      port: 10011
+      targetPort: 10011
+      protocol: TCP
+    - name: spoke-9000
+      port: 10002
+      targetPort: 10002
+      protocol: TCP
+    - name: spoke-9000-api
+      port: 10014
+      targetPort: 10014
+      protocol: TCP
+    - name: spoke-9001
+      port: 10003
+      targetPort: 10003
+      protocol: TCP
+    - name: spoke-9003
+      port: 10004
+      targetPort: 10004
+      protocol: TCP
+    - name: spoke-9003-api
+      port: 10012
+      targetPort: 10012
+      protocol: TCP
+    - name: spoke-0007
+      port: 10005
+      targetPort: 10005
+      protocol: TCP
+    - name: spoke-0008
+      port: 10006
+      targetPort: 10006
+      protocol: TCP
+    - name: spoke-0008-api
+      port: 10013
+      targetPort: 10013
+      protocol: TCP
+    - name: spoke-0001
+      port: 10007
+      targetPort: 10007
+      protocol: TCP
+    - name: example-spoke
+      port: 10008
+      targetPort: 10008
+      protocol: TCP
+    - name: example-spoke2
+      port: 10009
+      targetPort: 10009
+      protocol: TCP
+    - name: spoke-0002
+      port: 10010
+      targetPort: 10010
+      protocol: TCP
+    - name: spoke-0003
+      port: 10015
+      targetPort: 10015
+      protocol: TCP
+    - name: spoke-0004
+      port: 10016
+      targetPort: 10016
+      protocol: TCP
+    - name: spoke-0005
+      port: 10017
+      targetPort: 10017
+      protocol: TCP
+    # secret-share の保管役への経路 (tunnel-client の TARGETS の vault=)。
+    # ハブの窓口役 (ns secret-share) の HOLDERS がここを指す。
+    - name: vault-9002
+      port: 10018
+      targetPort: 10018
+      protocol: TCP
+    - name: vault-9000
+      port: 10019
+      targetPort: 10019
+      protocol: TCP

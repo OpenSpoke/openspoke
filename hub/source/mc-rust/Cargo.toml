@@ -1,0 +1,52 @@
+[package]
+name = "mc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "S3-compatible object storage CLI client (Rust reimplementation)"
+publish = false
+
+[[bin]]
+name = "mc"
+path = "src/main.rs"
+
+[dependencies]
+# 非同期ランタイム
+tokio = { version = "1", features = ["full"] }
+# HTTP クライアント (rustls で TLS、 streaming body)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+# CLI
+clap = { version = "4", features = ["derive"] }
+# シリアライズと XML
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = { version = "0.31", features = ["serialize"] }
+# URL 解析
+url = "2"
+# ログ
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# エラー
+anyhow = "1"
+thiserror = "1"
+# 時刻
+chrono = { version = "0.4", features = ["serde"] }
+# 便利ユーティリティ
+async-trait = "0.1"
+futures = "0.3"
+# `mc mirror` の並列転送用
+tokio-util = { version = "0.7", features = ["io"] }
+bytes = "1"
+percent-encoding = "2"
+# SigV4 用 (silo-rust の sigv4.rs と同じ crate 群)
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+# Multi-Object Delete などで Content-MD5 header 送出用
+md-5 = "0.10"
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

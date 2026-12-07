@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tunnel-server-ingress
+  namespace: mcp
+  annotations:
+    # gRPC バックエンドを nginx-ingress に伝える
+    nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    # Cloudflare Tunnel の idle timeout (100s) より長い方が
+    # 途中切れの原因を tunnel-server 側の keepalive に集約できる
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: '60'
+    nginx.ingress.kubernetes.io/proxy-read-timeout: '86400'
+    nginx.ingress.kubernetes.io/proxy-send-timeout: '86400'
+    # gRPC の frame 上限 (data_channel の GB 転送に備える)
+    nginx.ingress.kubernetes.io/proxy-body-size: '0'
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: hub.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: tunnel-server
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix

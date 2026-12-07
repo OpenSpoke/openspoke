@@ -1,0 +1,766 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-spoke-recorder
+  namespace: rag-spoke
+data:
+  spoke_recorder.py: |
+    """spoke_recorder.py
+    ====================================================================
+    スポーククラスタの K8s / Fleet 状態を継続的に観測し、 spoke ローカルの
+    OpenSearch に履歴として蓄積するモジュール。
+
+    設計方針:
+        - 60 秒周期でポーリング (K8s API watch は再接続処理が複雑になるため回避)
+        - 前回スナップショット (メモリ上) と比較して「変化があったもの」だけ記録
+        - 起動時に 1 回、 現状スナップショットを 1 レコードずつ記録 (起点になる)
+        - すべての index が起動時に idempotent 作成される
+        - namespace allowlist で観測対象を絞る (k8s_observer.py と共有)
+        - OpenSearch 書き込みは失敗しても本体を止めない (best-effort)
+
+    インデックス:
+        spoke_pod_events        Pod state 変化 (phase/restart/image/container state)
+        spoke_deployment_events Deployment 変化 (image tag/replicas/restarted-at)
+        spoke_configmap_events  ConfigMap ハッシュ変化 (中身は保存せずハッシュのみ)
+        spoke_node_events       Node ready 状態変化
+        spoke_bundle_events     Fleet Bundle / BundleDeployment 変化
+        spoke_k8s_events        K8s Warning 以上の event
+
+    main.py からの取り込み:
+        from spoke_recorder import router, register_lifecycle
+        app.include_router(router)
+        register_lifecycle(app)
+    """
+    from __future__ import annotations
+
+    import asyncio
+    import hashlib
+    import json
+    import logging
+    import os
+    import time
+    from datetime import datetime, timezone
+    from typing import Any, Dict, List, Optional, Tuple
+
+    import httpx
+    from fastapi import APIRouter, HTTPException
+
+    logger = logging.getLogger("spoke_recorder")
+    router = APIRouter()
+
+    # ── kubernetes client (遅延 import、 k8s_observer.py と同方針) ──
+    try:
+        from kubernetes import client as k8s_client
+        from kubernetes import config as k8s_config
+        from kubernetes.client.rest import ApiException
+        _K8S_AVAILABLE = True
+    except ImportError as _e:
+        logger.warning(f"[SPOKE_RECORDER] kubernetes library not available: {_e}")
+        _K8S_AVAILABLE = False
+        k8s_client = None
+        k8s_config = None
+        ApiException = Exception
+
+
+    # ── 環境変数 ──
+    _OS_URL = os.environ.get("OPENSEARCH_URL", "http://opensearch.rag-spoke.svc.cluster.local:9200")
+    _SPOKE_ID = os.environ.get("SPOKE_ID", "unknown")
+    _CLUSTER_NAME = os.environ.get("CLUSTER_NAME", "")  # 空なら SPOKE_ID を使う
+    _RECORDER_ENABLED = os.environ.get("SPOKE_RECORDER_ENABLED", "true").lower() == "true"
+    _RECORDER_INTERVAL_SEC = int(os.environ.get("SPOKE_RECORDER_INTERVAL_SEC", "60"))
+    _RETENTION_DAYS = int(os.environ.get("SPOKE_RECORDER_RETENTION_DAYS", "30"))
+
+    # 観測対象 namespace (k8s_observer.py の allowlist と揃える)
+    _ALLOWED_NAMESPACES = frozenset({
+        "rag-company1", "rag-spoke", "secretary", "voice", "builder",
+        "mcp", "rag", "pdf-converter",
+        "opensearch", "milvus", "memgraph", "valkey",
+        "keycloak",
+        "kube-system", "cattle-fleet-system", "cattle-fleet-local-system",
+        "cattle-system", "cert-manager", "ingress-nginx",
+        # 各 spoke 特有のアプリケーション ns も含める
+        "fleet-default", "fleet-local", "fleet-system",
+        "mattermost", "homepage", "gitlab", "kafka",
+        "ids-00010", "monitor-00010", "ids-00011", "monitor-00011",
+        "observability", "cloudflared",
+    })
+
+    # ── インデックス名 ──
+    IDX_POD = "spoke_pod_events"
+    IDX_DEPLOYMENT = "spoke_deployment_events"
+    IDX_CONFIGMAP = "spoke_configmap_events"
+    IDX_NODE = "spoke_node_events"
+    IDX_BUNDLE = "spoke_bundle_events"
+    IDX_K8S_EVENT = "spoke_k8s_events"
+
+    _ALL_INDICES = [
+        IDX_POD, IDX_DEPLOYMENT, IDX_CONFIGMAP,
+        IDX_NODE, IDX_BUNDLE, IDX_K8S_EVENT,
+    ]
+
+
+    # ── OpenSearch index mapping ──
+    def _base_mapping() -> Dict[str, Any]:
+        """全 index 共通の基礎 mapping。 spoke_id / cluster_name / timestamp / kind。"""
+        return {
+            "mappings": {
+                "properties": {
+                    "spoke_id": {"type": "keyword"},
+                    "cluster_name": {"type": "keyword"},
+                    "timestamp": {"type": "date"},
+                    "recorded_at": {"type": "date"},
+                    "kind": {"type": "keyword"},  # snapshot / change / create / delete
+                    "namespace": {"type": "keyword"},
+                    "name": {"type": "keyword"},
+                    "reason": {"type": "keyword"},
+                    "message": {"type": "text"},
+                    "previous": {"type": "object", "enabled": False},
+                    "current": {"type": "object", "enabled": False},
+                }
+            },
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+            },
+        }
+
+
+    # ── API client 遅延初期化 ──
+    _v1_core: Optional[Any] = None
+    _v1_apps: Optional[Any] = None
+    _v1_custom: Optional[Any] = None
+    _config_loaded: bool = False
+
+
+    def _load_config_once() -> None:
+        global _config_loaded
+        if _config_loaded or not _K8S_AVAILABLE:
+            return
+        try:
+            k8s_config.load_incluster_config()
+            _config_loaded = True
+        except Exception:
+            try:
+                k8s_config.load_kube_config()
+                _config_loaded = True
+            except Exception as e:
+                logger.error(f"[SPOKE_RECORDER] failed to load k8s config: {e}")
+                raise
+
+
+    def _core_api():
+        global _v1_core
+        _load_config_once()
+        if _v1_core is None:
+            _v1_core = k8s_client.CoreV1Api()
+        return _v1_core
+
+
+    def _apps_api():
+        global _v1_apps
+        _load_config_once()
+        if _v1_apps is None:
+            _v1_apps = k8s_client.AppsV1Api()
+        return _v1_apps
+
+
+    def _custom_api():
+        global _v1_custom
+        _load_config_once()
+        if _v1_custom is None:
+            _v1_custom = k8s_client.CustomObjectsApi()
+        return _v1_custom
+
+
+    # ── OpenSearch 操作 ──
+    async def _ensure_indices() -> None:
+        """全 index を idempotent に作成する (存在すればスキップ)。"""
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            for idx in _ALL_INDICES:
+                try:
+                    r = await c.head(f"{_OS_URL}/{idx}")
+                    if r.status_code == 200:
+                        continue
+                    cr = await c.put(f"{_OS_URL}/{idx}", json=_base_mapping())
+                    if cr.status_code not in (200, 201):
+                        logger.warning(f"[SPOKE_RECORDER] create index {idx} failed: {cr.status_code} {cr.text[:200]}")
+                    else:
+                        logger.info(f"[SPOKE_RECORDER] index created: {idx}")
+                except Exception as e:
+                    logger.error(f"[SPOKE_RECORDER] ensure index {idx} error: {e}")
+
+
+    async def _bulk_write(index: str, docs: List[Dict[str, Any]]) -> None:
+        """docs を bulk index で投入する。 失敗してもエラー扱いせず log のみ。"""
+        if not docs:
+            return
+        lines: List[str] = []
+        for d in docs:
+            lines.append(json.dumps({"index": {"_index": index}}))
+            lines.append(json.dumps(d, default=str))
+        body = "\n".join(lines) + "\n"
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as c:
+                r = await c.post(
+                    f"{_OS_URL}/_bulk",
+                    content=body,
+                    headers={"Content-Type": "application/x-ndjson"},
+                )
+                if r.status_code >= 400:
+                    logger.warning(f"[SPOKE_RECORDER] bulk write {index} failed: {r.status_code} {r.text[:200]}")
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] bulk write {index} error: {e}")
+
+
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+
+    def _cluster_label() -> str:
+        return _CLUSTER_NAME or _SPOKE_ID
+
+
+    def _base_doc(kind: str, namespace: str = "", name: str = "") -> Dict[str, Any]:
+        return {
+            "spoke_id": _SPOKE_ID,
+            "cluster_name": _cluster_label(),
+            "timestamp": _now_iso(),
+            "recorded_at": _now_iso(),
+            "kind": kind,
+            "namespace": namespace,
+            "name": name,
+        }
+
+
+    # ── 状態抽出ヘルパ ──
+    def _pod_state(pod: Any) -> Dict[str, Any]:
+        """Pod の観測対象状態を抽出。 変化検出用の compact dict。"""
+        status = pod.status
+        spec = pod.spec
+        containers = []
+        total_restarts = 0
+        for cs in (status.container_statuses or []):
+            state = {}
+            if cs.state:
+                if cs.state.running:
+                    state = {"type": "running", "started_at": str(cs.state.running.started_at) if cs.state.running.started_at else ""}
+                elif cs.state.waiting:
+                    state = {"type": "waiting", "reason": cs.state.waiting.reason or ""}
+                elif cs.state.terminated:
+                    state = {
+                        "type": "terminated",
+                        "reason": cs.state.terminated.reason or "",
+                        "exit_code": cs.state.terminated.exit_code,
+                    }
+            containers.append({
+                "name": cs.name,
+                "image": cs.image,
+                "ready": cs.ready,
+                "restart_count": cs.restart_count,
+                "state": state,
+            })
+            total_restarts += (cs.restart_count or 0)
+        return {
+            "phase": status.phase or "",
+            "node": spec.node_name or "",
+            "pod_ip": status.pod_ip or "",
+            "total_restarts": total_restarts,
+            "containers": containers,
+        }
+
+
+    def _deployment_state(dep: Any) -> Dict[str, Any]:
+        spec = dep.spec
+        status = dep.status
+        meta = dep.metadata
+        annotations = dict(meta.annotations or {})
+        containers = []
+        tmpl = spec.template.spec if spec.template and spec.template.spec else None
+        if tmpl:
+            for c in (tmpl.containers or []):
+                containers.append({"name": c.name, "image": c.image})
+        return {
+            "replicas_spec": spec.replicas,
+            "replicas_available": status.available_replicas or 0,
+            "replicas_ready": status.ready_replicas or 0,
+            "generation": meta.generation,
+            "observed_generation": status.observed_generation,
+            "restarted_at": annotations.get("restarted-at", "") or annotations.get("kubectl.kubernetes.io/restartedAt", ""),
+            "containers": containers,
+        }
+
+
+    def _configmap_state(cm: Any) -> Dict[str, Any]:
+        """ConfigMap の data セクションを SHA-256 でハッシュ化。 中身は保存しない。"""
+        data = cm.data or {}
+        binary = cm.binary_data or {}
+        combined = json.dumps({"data": data, "binary": {k: True for k in binary}}, sort_keys=True)
+        sha = hashlib.sha256(combined.encode("utf-8")).hexdigest()
+        return {
+            "hash": sha,
+            "keys": sorted(list(data.keys()) + list(binary.keys())),
+            "size_bytes": sum(len(v) for v in data.values()) + sum(len(v) for v in binary.values()),
+        }
+
+
+    def _node_state(node: Any) -> Dict[str, Any]:
+        status = node.status
+        ready = "Unknown"
+        for cond in (status.conditions or []):
+            if cond.type == "Ready":
+                ready = cond.status
+                break
+        conds = {c.type: c.status for c in (status.conditions or [])}
+        labels = dict(node.metadata.labels or {})
+        return {
+            "ready": ready,
+            "conditions": conds,
+            "kubelet_version": (status.node_info.kubelet_version if status.node_info else ""),
+            "labels_role": {k: v for k, v in labels.items() if "role" in k or "nodetype" in k or "spoke-node" in k},
+        }
+
+
+    def _bundle_summary(b: Dict[str, Any]) -> Dict[str, Any]:
+        meta = b.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        status = b.get("status") or {}
+        summary = status.get("summary") or {}
+        display = status.get("display") or {}
+        return {
+            "gitrepo": labels.get("fleet.cattle.io/repo-name", ""),
+            "commit": labels.get("fleet.cattle.io/commit", ""),
+            "summary": {
+                "ready": summary.get("ready", 0),
+                "desiredReady": summary.get("desiredReady", 0),
+                "notReady": summary.get("notReady", 0),
+                "errApplied": summary.get("errApplied", 0),
+                "outOfSync": summary.get("outOfSync", 0),
+                "waitApplied": summary.get("waitApplied", 0),
+            },
+            "display_state": display.get("state", ""),
+        }
+
+
+    def _bundle_deployment_summary(bd: Dict[str, Any]) -> Dict[str, Any]:
+        meta = bd.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        status = bd.get("status") or {}
+        display = status.get("display") or {}
+        return {
+            "bundle": labels.get("fleet.cattle.io/bundle-name", ""),
+            "gitrepo": labels.get("fleet.cattle.io/repo-name", ""),
+            "commit": labels.get("fleet.cattle.io/commit", ""),
+            "deployed": status.get("deployed", False),
+            "ready": status.get("ready", False),
+            "non_modified": status.get("nonModified", True),
+            "display_state": display.get("state", ""),
+        }
+
+
+    # ── 収集ループ ──
+    # 直前スナップショット (メモリ)。 key は kind:namespace/name、 value は state dict
+    _prev_state: Dict[str, Dict[str, Any]] = {}
+
+
+    def _snap_key(kind: str, namespace: str, name: str) -> str:
+        return f"{kind}:{namespace}/{name}"
+
+
+    def _diff_dict(prev: Dict[str, Any], curr: Dict[str, Any]) -> Dict[str, Any]:
+        """変化したフィールドだけを含む dict を返す。 深さ 1 のみ。"""
+        out: Dict[str, Any] = {}
+        for k in set(list(prev.keys()) + list(curr.keys())):
+            if prev.get(k) != curr.get(k):
+                out[k] = {"prev": prev.get(k), "curr": curr.get(k)}
+        return out
+
+
+    async def _collect_pods(initial: bool) -> None:
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _core_api()
+            pods = api.list_pod_for_all_namespaces(_request_timeout=30).items
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list pods failed: {e}")
+            return
+        for pod in pods:
+            ns = pod.metadata.namespace or ""
+            name = pod.metadata.name or ""
+            if ns not in _ALLOWED_NAMESPACES:
+                continue
+            state = _pod_state(pod)
+            key = _snap_key("pod", ns, name)
+            prev = _prev_state.get(key)
+            if initial:
+                doc = _base_doc("snapshot", ns, name)
+                doc["current"] = state
+                docs.append(doc)
+            elif prev != state:
+                doc = _base_doc("change", ns, name)
+                doc["previous"] = prev or {}
+                doc["current"] = state
+                doc["reason"] = _pod_change_reason(prev, state)
+                docs.append(doc)
+            _prev_state[key] = state
+        await _bulk_write(IDX_POD, docs)
+
+
+    def _pod_change_reason(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> str:
+        if prev is None:
+            return "created"
+        reasons = []
+        if prev.get("phase") != curr.get("phase"):
+            reasons.append(f"phase:{prev.get('phase')}->{curr.get('phase')}")
+        if prev.get("total_restarts", 0) < curr.get("total_restarts", 0):
+            reasons.append(f"restart:+{curr.get('total_restarts', 0) - prev.get('total_restarts', 0)}")
+        if prev.get("node") != curr.get("node"):
+            reasons.append(f"node:{prev.get('node')}->{curr.get('node')}")
+        prev_images = sorted([c.get("image", "") for c in (prev.get("containers") or [])])
+        curr_images = sorted([c.get("image", "") for c in (curr.get("containers") or [])])
+        if prev_images != curr_images:
+            reasons.append("image_changed")
+        return ",".join(reasons) or "state_changed"
+
+
+    async def _collect_deployments(initial: bool) -> None:
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _apps_api()
+            deps = api.list_deployment_for_all_namespaces(_request_timeout=30).items
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list deployments failed: {e}")
+            return
+        for dep in deps:
+            ns = dep.metadata.namespace or ""
+            name = dep.metadata.name or ""
+            if ns not in _ALLOWED_NAMESPACES:
+                continue
+            state = _deployment_state(dep)
+            key = _snap_key("deploy", ns, name)
+            prev = _prev_state.get(key)
+            if initial:
+                doc = _base_doc("snapshot", ns, name)
+                doc["current"] = state
+                docs.append(doc)
+            elif prev != state:
+                doc = _base_doc("change", ns, name)
+                doc["previous"] = prev or {}
+                doc["current"] = state
+                doc["reason"] = _deployment_change_reason(prev, state)
+                docs.append(doc)
+            _prev_state[key] = state
+        await _bulk_write(IDX_DEPLOYMENT, docs)
+
+
+    def _deployment_change_reason(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> str:
+        if prev is None:
+            return "created"
+        reasons = []
+        if prev.get("replicas_spec") != curr.get("replicas_spec"):
+            reasons.append(f"replicas:{prev.get('replicas_spec')}->{curr.get('replicas_spec')}")
+        if prev.get("restarted_at") != curr.get("restarted_at"):
+            reasons.append("restarted_at_bumped")
+        prev_images = sorted([c.get("image", "") for c in (prev.get("containers") or [])])
+        curr_images = sorted([c.get("image", "") for c in (curr.get("containers") or [])])
+        if prev_images != curr_images:
+            reasons.append("image_changed")
+        if prev.get("generation") != curr.get("generation"):
+            reasons.append(f"generation:{prev.get('generation')}->{curr.get('generation')}")
+        return ",".join(reasons) or "state_changed"
+
+
+    async def _collect_configmaps(initial: bool) -> None:
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _core_api()
+            cms = api.list_config_map_for_all_namespaces(_request_timeout=30).items
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list configmaps failed: {e}")
+            return
+        for cm in cms:
+            ns = cm.metadata.namespace or ""
+            name = cm.metadata.name or ""
+            if ns not in _ALLOWED_NAMESPACES:
+                continue
+            state = _configmap_state(cm)
+            key = _snap_key("cm", ns, name)
+            prev = _prev_state.get(key)
+            if initial:
+                doc = _base_doc("snapshot", ns, name)
+                doc["current"] = state
+                docs.append(doc)
+            elif prev != state:
+                doc = _base_doc("change", ns, name)
+                doc["previous"] = prev or {}
+                doc["current"] = state
+                doc["reason"] = "hash_changed" if prev else "created"
+                docs.append(doc)
+            _prev_state[key] = state
+        await _bulk_write(IDX_CONFIGMAP, docs)
+
+
+    async def _collect_nodes(initial: bool) -> None:
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _core_api()
+            nodes = api.list_node(_request_timeout=30).items
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list nodes failed: {e}")
+            return
+        for node in nodes:
+            name = node.metadata.name or ""
+            state = _node_state(node)
+            key = _snap_key("node", "", name)
+            prev = _prev_state.get(key)
+            if initial:
+                doc = _base_doc("snapshot", "", name)
+                doc["current"] = state
+                docs.append(doc)
+            elif prev != state:
+                doc = _base_doc("change", "", name)
+                doc["previous"] = prev or {}
+                doc["current"] = state
+                doc["reason"] = f"ready:{prev.get('ready') if prev else '?'}->{state.get('ready')}"
+                docs.append(doc)
+            _prev_state[key] = state
+        await _bulk_write(IDX_NODE, docs)
+
+
+    async def _collect_bundles(initial: bool) -> None:
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _custom_api()
+            # Bundle は fleet-default にしか無い
+            bundles = api.list_namespaced_custom_object(
+                group="fleet.cattle.io", version="v1alpha1",
+                namespace="fleet-default", plural="bundles", _request_timeout=15,
+            )
+            for b in (bundles.get("items") or []):
+                meta = b.get("metadata") or {}
+                name = meta.get("name", "")
+                ns = meta.get("namespace", "fleet-default")
+                state = _bundle_summary(b)
+                key = _snap_key("bundle", ns, name)
+                prev = _prev_state.get(key)
+                if initial:
+                    doc = _base_doc("snapshot", ns, name)
+                    doc["current"] = state
+                    docs.append(doc)
+                elif prev != state:
+                    doc = _base_doc("change", ns, name)
+                    doc["previous"] = prev or {}
+                    doc["current"] = state
+                    prev_c = (prev or {}).get("commit", "")
+                    curr_c = state.get("commit", "")
+                    prev_s = (prev or {}).get("display_state", "")
+                    curr_s = state.get("display_state", "")
+                    reasons = []
+                    if prev_c != curr_c:
+                        reasons.append(f"commit:{prev_c[:7]}->{curr_c[:7]}")
+                    if prev_s != curr_s:
+                        reasons.append(f"state:{prev_s}->{curr_s}")
+                    doc["reason"] = ",".join(reasons) or "state_changed"
+                    docs.append(doc)
+                _prev_state[key] = state
+        except ApiException as e:
+            if e.status != 404:
+                logger.warning(f"[SPOKE_RECORDER] list bundles: {e.status}")
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list bundles failed: {e}")
+
+        try:
+            api = _custom_api()
+            bds = api.list_cluster_custom_object(
+                group="fleet.cattle.io", version="v1alpha1",
+                plural="bundledeployments", _request_timeout=20,
+            )
+            for bd in (bds.get("items") or []):
+                meta = bd.get("metadata") or {}
+                name = meta.get("name", "")
+                ns = meta.get("namespace", "")
+                state = _bundle_deployment_summary(bd)
+                key = _snap_key("bd", ns, name)
+                prev = _prev_state.get(key)
+                if initial:
+                    doc = _base_doc("snapshot", ns, name)
+                    doc["current"] = state
+                    docs.append(doc)
+                elif prev != state:
+                    doc = _base_doc("change", ns, name)
+                    doc["previous"] = prev or {}
+                    doc["current"] = state
+                    prev_s = (prev or {}).get("display_state", "")
+                    curr_s = state.get("display_state", "")
+                    doc["reason"] = f"state:{prev_s}->{curr_s}" if prev_s != curr_s else "state_changed"
+                    docs.append(doc)
+                _prev_state[key] = state
+        except ApiException as e:
+            if e.status != 404:
+                logger.warning(f"[SPOKE_RECORDER] list bundledeployments: {e.status}")
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list bundledeployments failed: {e}")
+
+        await _bulk_write(IDX_BUNDLE, docs)
+
+
+    # K8s Event 収集は state 差分ではなく、 「未記録の event」を都度取り込む方式
+    _last_event_uids: set = set()
+
+
+    async def _collect_k8s_events(initial: bool) -> None:
+        """K8s Event を Warning 以上に絞って蓄積する。 uid の memoize で重複防止。"""
+        docs: List[Dict[str, Any]] = []
+        try:
+            api = _core_api()
+            events = api.list_event_for_all_namespaces(_request_timeout=30).items
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] list events failed: {e}")
+            return
+        for ev in events:
+            ns = ev.metadata.namespace or ""
+            if ns not in _ALLOWED_NAMESPACES:
+                continue
+            if (ev.type or "").lower() != "warning":
+                continue
+            uid = ev.metadata.uid or ""
+            if not uid or uid in _last_event_uids:
+                continue
+            _last_event_uids.add(uid)
+            involved = ev.involved_object
+            doc = _base_doc("event", ns, ev.metadata.name or "")
+            doc["reason"] = ev.reason or ""
+            doc["message"] = (ev.message or "")[:1000]
+            doc["current"] = {
+                "type": ev.type,
+                "count": ev.count,
+                "first_timestamp": str(ev.first_timestamp) if ev.first_timestamp else "",
+                "last_timestamp": str(ev.last_timestamp) if ev.last_timestamp else "",
+                "involved_kind": involved.kind if involved else "",
+                "involved_name": involved.name if involved else "",
+                "source_component": (ev.source.component if ev.source else ""),
+            }
+            docs.append(doc)
+        # メモリ使用量の抑制: uid セットを 10000 件で切り詰める
+        if len(_last_event_uids) > 10000:
+            _last_event_uids.clear()
+        await _bulk_write(IDX_K8S_EVENT, docs)
+
+
+    _recorder_task: Optional[asyncio.Task] = None
+    _recorder_stop: bool = False
+    _recorder_stats: Dict[str, Any] = {
+        "started_at": "",
+        "last_run_at": "",
+        "last_run_duration_ms": 0,
+        "run_count": 0,
+        "error_count": 0,
+        "initial_snapshot_done": False,
+    }
+
+
+    async def _recorder_loop() -> None:
+        global _recorder_stop
+        _recorder_stats["started_at"] = _now_iso()
+        logger.info(f"[SPOKE_RECORDER] loop starting, interval={_RECORDER_INTERVAL_SEC}s, spoke_id={_SPOKE_ID}")
+
+        # 起動時のインデックス確保
+        try:
+            await _ensure_indices()
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] ensure_indices failed: {e}")
+
+        # 起動時スナップショット (initial=True で全件記録)
+        logger.info("[SPOKE_RECORDER] taking initial snapshot")
+        try:
+            await asyncio.gather(
+                _collect_pods(True),
+                _collect_deployments(True),
+                _collect_configmaps(True),
+                _collect_nodes(True),
+                _collect_bundles(True),
+                _collect_k8s_events(True),
+                return_exceptions=True,
+            )
+            _recorder_stats["initial_snapshot_done"] = True
+            logger.info("[SPOKE_RECORDER] initial snapshot done")
+        except Exception as e:
+            logger.error(f"[SPOKE_RECORDER] initial snapshot failed: {e}")
+
+        while not _recorder_stop:
+            try:
+                await asyncio.sleep(_RECORDER_INTERVAL_SEC)
+                if _recorder_stop:
+                    break
+                t0 = time.time()
+                await asyncio.gather(
+                    _collect_pods(False),
+                    _collect_deployments(False),
+                    _collect_configmaps(False),
+                    _collect_nodes(False),
+                    _collect_bundles(False),
+                    _collect_k8s_events(False),
+                    return_exceptions=True,
+                )
+                dur_ms = int((time.time() - t0) * 1000)
+                _recorder_stats["last_run_at"] = _now_iso()
+                _recorder_stats["last_run_duration_ms"] = dur_ms
+                _recorder_stats["run_count"] += 1
+            except asyncio.CancelledError:
+                logger.info("[SPOKE_RECORDER] loop cancelled")
+                break
+            except Exception as e:
+                _recorder_stats["error_count"] += 1
+                logger.error(f"[SPOKE_RECORDER] loop tick error: {e}")
+
+        logger.info("[SPOKE_RECORDER] loop exited")
+
+
+    # ── 外部公開: lifecycle 登録関数 ──
+    def register_lifecycle(app) -> None:
+        """FastAPI app に startup/shutdown handler を追加する。 main.py から呼ぶ。"""
+        if not _RECORDER_ENABLED:
+            logger.info("[SPOKE_RECORDER] disabled by SPOKE_RECORDER_ENABLED=false")
+            return
+        if not _K8S_AVAILABLE:
+            logger.warning("[SPOKE_RECORDER] disabled: kubernetes library not available")
+            return
+
+        async def _startup():
+            global _recorder_task, _recorder_stop
+            _recorder_stop = False
+            _recorder_task = asyncio.create_task(_recorder_loop())
+            logger.info("[SPOKE_RECORDER] background task scheduled")
+
+        async def _shutdown():
+            global _recorder_task, _recorder_stop
+            _recorder_stop = True
+            if _recorder_task is not None:
+                _recorder_task.cancel()
+                try:
+                    await asyncio.wait_for(_recorder_task, timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+                _recorder_task = None
+            logger.info("[SPOKE_RECORDER] shutdown complete")
+
+        app.add_event_handler("startup", _startup)
+        app.add_event_handler("shutdown", _shutdown)
+
+
+    # ── ステータス確認 REST ──
+    @router.get("/core/history/recorder/status")
+    async def recorder_status() -> Dict[str, Any]:
+        """recorder ループの稼働状況を返す。"""
+        return {
+            "enabled": _RECORDER_ENABLED,
+            "k8s_available": _K8S_AVAILABLE,
+            "spoke_id": _SPOKE_ID,
+            "cluster_name": _cluster_label(),
+            "interval_sec": _RECORDER_INTERVAL_SEC,
+            "retention_days": _RETENTION_DAYS,
+            "task_running": (_recorder_task is not None and not _recorder_task.done()) if _recorder_task else False,
+            "stats": _recorder_stats,
+            "state_cache_size": len(_prev_state),
+            "seen_event_uids": len(_last_event_uids),
+            "indices": _ALL_INDICES,
+        }

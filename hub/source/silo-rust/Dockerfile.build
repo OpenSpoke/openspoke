@@ -1,0 +1,39 @@
+# silo-rust をソースから distroless イメージに焼くマルチステージビルド。
+#
+# rust:1-alpine (alpine base = musl target) で cargo build --release し、
+# 生成された static ELF を distroless static-debian12 に COPY する。
+
+FROM rust:1-alpine AS build
+
+WORKDIR /src
+
+RUN apk add -U --no-cache musl-dev
+
+# ソース一式を COPY し、 リリースビルドする。
+# キャッシュ最適化 (依存の layer 分離) は後で追加する。
+COPY Cargo.toml ./
+COPY src ./src
+# 試験を先に走らせる。 落ちたらイメージを焼かない。
+# sigv4 の正準形 (Authorization ヘッダー方式と presigned URL の両方) の
+# 試験がここで回るので、 署名の取り違えがイメージまで届かない。
+RUN cargo test --release
+RUN cargo build --release
+
+# prep stage: distroless final には RUN が無いので /data を先に作る。
+FROM busybox:1.37.0 AS prep
+RUN mkdir -p /prep/data && chmod 0777 /prep/data
+
+FROM gcr.io/distroless/static-debian12:latest
+
+LABEL org.opencontainers.image.title="silo (Rust)" \
+      org.opencontainers.image.description="S3-compatible object storage (Rust reimplementation)" \
+      org.opencontainers.image.source="https://github.com/OpenSpoke/openspoke"
+
+COPY --from=build /src/target/release/silo /usr/bin/silo
+COPY --from=prep --chmod=0777 /prep/ /
+
+EXPOSE 9000
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/bin/silo"]
+CMD ["server", "/data"]

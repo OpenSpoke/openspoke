@@ -1,0 +1,31 @@
+# ハブがハブのクラスター自身に kubectl を使うための ServiceAccount (cluster_kubectl など)。
+# install.sh の spoke の段が適用し、このトークンから kubeconfig を作ってハブに登録する。
+# ハブは各クラスターの管理者の kubeconfig を預かる設計なので、cluster-admin に結び付ける。
+# kubeconfig の本体は secret-share に分けて預けられ、OpenSearch には残らない。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openspoke-hub-kubectl
+  namespace: mcp
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openspoke-hub-kubectl-token
+  namespace: mcp
+  annotations:
+    kubernetes.io/service-account.name: openspoke-hub-kubectl
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openspoke-hub-kubectl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: openspoke-hub-kubectl
+    namespace: mcp

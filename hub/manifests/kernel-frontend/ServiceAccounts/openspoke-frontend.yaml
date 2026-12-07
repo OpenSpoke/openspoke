@@ -1,0 +1,11 @@
+#  管理画面 (openspoke-frontend) 専用の ServiceAccount。
+#
+#  secret-share の点検 (GET /v1/inventory) を呼ぶときの主体
+#  system:serviceaccount:rag-company1:openspoke-frontend になる。
+#  secret-share の認可規則 (secret-share-policy) で与えているのは inspect だけで、
+#  値の読み書きはできない。Kubernetes の権限 (Role) は何も付けない。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openspoke-frontend
+  namespace: rag-company1

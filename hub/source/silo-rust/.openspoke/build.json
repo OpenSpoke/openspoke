@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "silo-rust",
+  "branch": "main",
+  "jobs": [
+    {
+      "name": "image",
+      "workdir": "hub/source/silo-rust",
+      "dockerfile": "Dockerfile.build",
+      "image_push": "registry.example.com/silo-rust",
+      "cpu": "4",
+      "memory": "8Gi"
+    }
+  ]
+}

@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tunnel-server
+  namespace: mcp
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: tunnel-server
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: tunnel-server
+      annotations:
+        restarted-at: "2026-12-02T15:30:00Z"
+    spec:
+      # mcp-company1 と同じノード (rag-type=milvus) に置く。
+      # tunnel-server が呼ばれるのはハブ内 cluster_* からで、
+      # ハブ内 = mcp-company1 と近い方が理にかなう。
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: rag-type
+                    operator: In
+                    values:
+                      - milvus
+      containers:
+        - name: tunnel-server
+          image: registry.example.com/openspoke-tunnel-server:rust-20260926-072657
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TUNNEL_GRPC_LISTEN
+              value: ":8080"
+            - name: TUNNEL_METRICS_LISTEN
+              value: ":9090"
+            # TUNNEL_SPOKES は Secret から。 Phase 1 は 1 spoke のみ:
+            # "spoke-9002:10001:<random-token>"
+            # Phase 3 で Ed25519 に差し替えるため、 このフォーマットは仮。
+            - name: TUNNEL_SPOKES
+              valueFrom:
+                secretKeyRef:
+                  name: tunnel-server-spokes
+                  key: spokes
+          ports:
+            - containerPort: 8080
+              name: grpc
+              protocol: TCP
+            - containerPort: 9090
+              name: metrics
+              protocol: TCP
+            - containerPort: 10001
+              name: spoke-9002
+              protocol: TCP
+            - containerPort: 10011
+              name: spoke-9002-api
+              protocol: TCP
+            - containerPort: 10002
+              name: spoke-9000
+              protocol: TCP
+            - containerPort: 10014
+              name: spoke-9000-api
+              protocol: TCP
+            - containerPort: 10003
+              name: spoke-9001
+              protocol: TCP
+            - containerPort: 10004
+              name: spoke-9003
+              protocol: TCP
+            - containerPort: 10012
+              name: spoke-9003-api
+              protocol: TCP
+            - containerPort: 10005
+              name: spoke-0007
+              protocol: TCP
+            - containerPort: 10006
+              name: spoke-0008
+              protocol: TCP
+            - containerPort: 10013
+              name: spoke-0008-api
+              protocol: TCP
+            - containerPort: 10007
+              name: spoke-0001
+              protocol: TCP
+            - containerPort: 10008
+              name: example-spoke
+              protocol: TCP
+            - containerPort: 10009
+              name: example-spoke2
+              protocol: TCP
+            - containerPort: 10010
+              name: spoke-0002
+              protocol: TCP
+            - containerPort: 10015
+              name: spoke-0003
+              protocol: TCP
+            - containerPort: 10016
+              name: spoke-0004
+              protocol: TCP
+            - containerPort: 10017
+              name: spoke-0005
+              protocol: TCP
+            - containerPort: 10018
+              name: vault-9002
+              protocol: TCP
+            - containerPort: 10019
+              name: vault-9000
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            tcpSocket:
+              port: 8080
+            timeoutSeconds: 1
+          livenessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            tcpSocket:
+              port: 8080
+            timeoutSeconds: 3
+          resources:
+            limits:
+              cpu: 500m
+              memory: 128Mi
+            requests:
+              cpu: 50m
+              memory: 32Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30

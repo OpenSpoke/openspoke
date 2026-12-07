@@ -1,0 +1,1013 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-task
+  namespace: rag-company1
+data:
+  task.py: |
+    """
+    task.py — MCP 課題キューのカーネル側ルーター (第 4 版)
+
+    第 3 版の追加: 途中保存と再開 (一つの課題を何回かの会話に分けて処理する)
+      - /core/taskq/pause で中断のメモを残して pending に戻す (試行に数えない)
+      - claim の返事に再開の手がかり (中断のメモ・経過・送った分の件数と末尾) を入れる
+      - /core/taskq/parts で送った分を読み返す
+      - lease 切れの課題を取り直すとき、 前回の取得の後に経過か送った分が増えていれば試行に数えない
+    第 4 版の追加: 課題のグループ
+      - 課題に group (用途側が決める束ねの鍵。 例: 依頼番号@対象) を持たせる
+      - claim と submit の次取得を group で絞れる。 group 指定時は wait_sec 秒まで次の課題を待てる
+      - create で同じ dedupe_key の取り消し済み課題があれば pending に戻して積み直す。
+        group の無い既存課題には group を付ける
+      - cancel を queue と group で一括にできる
+    第 5 版の追加: 明示的な取り消しの自動 revive 抑制
+      - cancel に prevent_revive=True を渡すと、 課題に no_revive フラグを立て、 次の create で
+        pending に戻るのを抑制する (人の意図した中断を、 直後の自動 create が消さないようにする)
+      - clear_no_revive (queue + group / group_prefix) で、 cancelled 課題の no_revive を外す
+        (「中断した依頼を再開した」 ときに呼ぶと、 次の create で既存の cancelled が pending に戻る)
+
+    第 6 版の追加: 中身の無い結果を断る
+      - 形の検証に minItems / maxItems / minLength / maxLength / pattern を足す
+      - 課題が結果の形を持つとき、 done 以外の提出で JSON の object を出したら 422 で断る
+        (中身の無い結果を needs_human にして検証をすり抜けるのを防ぐ)
+
+    索引:
+      - task_queue    課題そのもの。 task_id が _id。
+      - task_results  task_id ごとの結果 (1 件 1 _doc)。 task_id が _id。
+
+    状態:
+      pending → claimed → done / failed / needs_human
+      claimed → waiting_user (質問) → pending (回答) → claimed (続き)
+      claimed → pending (中断) → claimed (続き)
+      pending / claimed / waiting_user / needs_human → cancelled (中止)
+
+    エンドポイント (全て POST, JSON):
+      /core/taskq/create       課題を積む (dedupe_key で重複を防ぐ、 response_schema を持てる)
+      /core/taskq/claim        1 件取得し lease を付ける (if_seq_no/if_primary_term で排他)
+      /core/taskq/submit       結果を保管し、 同じ返事に次の課題を同梱 (形の検証、 分割提出の結合)
+      /core/taskq/submit_part  大きな結果を分けて送る (submit の from_parts で結合)
+      /core/taskq/input        指示本文を位置と長さを指定して読む
+      /core/taskq/log          途中経過を 1 行追記する
+      /core/taskq/ask          人に質問して waiting_user で待つ
+      /core/taskq/answer       質問に答えて pending に戻す
+      /core/taskq/result       課題の状態と結果を返す
+      /core/taskq/cancel       課題を中止する (1 件、 または queue と group で一括)
+      /core/taskq/clear_no_revive  cancelled 課題の no_revive フラグを外す (「再開」 時に用途側が呼ぶ)
+      /core/taskq/heartbeat    lease 延長
+      /core/taskq/release      lease を解いて pending に戻す
+      /core/taskq/pause        中断のメモを残して pending に戻す (次の claim は試行に数えない)
+      /core/taskq/parts        送った分 (submit_part) を連結して位置と長さを指定して読む
+      /core/taskq/list         キューの状況を state ごとに集計
+
+    prefix は /core/taskq/* (/core/task/* は旧 Valkey ベースの task 系が使っていて衝突する)。
+
+    認可は mcp-company1 の task_tools.py 側で行い、 このモジュール自身は user identity を扱わない
+    (カーネル内部 API のため。 課題を作るジョブはカーネルを直接呼ぶ)。
+    """
+
+    from __future__ import annotations
+
+    import hashlib
+    import json
+    import logging
+    import os
+    import re
+    import time
+    import uuid
+    from datetime import datetime, timedelta, timezone
+
+    import requests
+    from fastapi import APIRouter, HTTPException
+
+    logger = logging.getLogger("task")
+
+    router = APIRouter()
+
+    OPENSEARCH_URL = os.environ.get(
+        "OPENSEARCH_URL",
+        "http://opensearch-cluster-master.opensearch.svc.cluster.local:9200",
+    )
+
+    TASK_QUEUE_INDEX = "task_queue"
+    TASK_RESULTS_INDEX = "task_results"
+
+    DEFAULT_LEASE_MINUTES = 15
+    CLAIM_CANDIDATE_SIZE = 10
+    INPUT_PAGE_DEFAULT = 20000      # /core/taskq/input の既定の読み出し長 (文字)
+    INPUT_PAGE_MAX = 60000
+    MAX_RESULT_PARTS = 200
+    MAX_PROGRESS_LOG = 500
+    MAX_PAUSES = 100                # 中断の回数の上限 (超えたら pause を断る)
+    PARTS_TAIL_CHARS = 800          # claim の返事に入れる送った分の末尾の長さ
+    SCHEMA_ERROR_LIMIT = 30
+    CLAIM_WAIT_MAX_SEC = 120        # group 指定の取得で次の課題を待つ長さの上限 (秒)
+    CLAIM_WAIT_POLL_SEC = 3         # 待つあいだに確かめる間隔 (秒)
+    GROUP_CANCEL_MAX = 500          # group 一括の取り消しで 1 回に扱う上限
+
+    STATES = ("pending", "claimed", "waiting_user", "done", "failed", "needs_human", "cancelled")
+    CANCELLABLE = ("pending", "claimed", "waiting_user", "needs_human")
+
+    _indices_ensured = [False]
+
+    _QUEUE_PROPERTIES = {
+        "task_id":              {"type": "keyword"},
+        "queue":                {"type": "keyword"},
+        "instruction":          {"type": "text"},
+        "input_refs":           {"type": "keyword"},
+        "output_target":        {"type": "keyword"},
+        "state":                {"type": "keyword"},
+        "lease_owner":          {"type": "keyword"},
+        "lease_token":          {"type": "keyword"},
+        "lease_until":          {"type": "date"},
+        "attempts":             {"type": "integer"},
+        "max_attempts":         {"type": "integer"},
+        "created_by":           {"type": "keyword"},
+        "parent_task_id":       {"type": "keyword"},
+        "created_at":           {"type": "date"},
+        "updated_at":           {"type": "date"},
+        # 第 2 版
+        "dedupe_key":           {"type": "keyword"},
+        "op":                   {"type": "keyword"},
+        "response_schema_json": {"type": "text", "index": False},
+        "resume_after_answer":  {"type": "boolean"},
+        "question":             {"type": "text"},
+        "qa":                   {"type": "object", "enabled": False},
+        "progress_log":         {"type": "object", "enabled": False},
+        "result_parts":         {"type": "object", "enabled": False},
+        "cancel_reason":        {"type": "text", "index": False},
+        # 第 3 版
+        "pause_note":           {"type": "text", "index": False},
+        "paused_at":            {"type": "date"},
+        "pauses":               {"type": "integer"},
+        "claim_progress":       {"type": "integer"},
+        # 第 4 版
+        "group":                {"type": "keyword"},
+        "claim_group":          {"type": "keyword"},
+        # 第 5 版
+        "no_revive":            {"type": "boolean"},
+    }
+
+    _RESULTS_PROPERTIES = {
+        "task_id":     {"type": "keyword"},
+        "result":      {"type": "text"},
+        "status":      {"type": "keyword"},
+        "model":       {"type": "keyword"},
+        "tokens":      {"type": "integer"},
+        "cost_usd":    {"type": "float"},
+        "finished_at": {"type": "date"},
+    }
+
+
+    def _now_utc_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+
+    def _future_utc_iso(minutes: int) -> str:
+        return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+
+
+    def _os_url() -> str:
+        return OPENSEARCH_URL.rstrip("/")
+
+
+    def _ensure_indices() -> None:
+        """task_queue と task_results が無ければ作り、 第 2 版の項目を mapping に足す (冪等)。"""
+        if _indices_ensured[0]:
+            return
+        url = _os_url()
+        ok = True
+        for name, props in [(TASK_QUEUE_INDEX, _QUEUE_PROPERTIES), (TASK_RESULTS_INDEX, _RESULTS_PROPERTIES)]:
+            try:
+                head = requests.head(f"{url}/{name}", timeout=5)
+                if head.status_code != 200:
+                    created = requests.put(
+                        f"{url}/{name}",
+                        json={
+                            "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "1s"},
+                            "mappings": {"properties": props},
+                        },
+                        headers={"Content-Type": "application/json"},
+                        timeout=10,
+                    )
+                    if created.status_code in (200, 201):
+                        logger.info(f"[TASK] created OpenSearch index: {name}")
+                    elif not (created.status_code == 400 and "resource_already_exists" in created.text):
+                        logger.error(f"[TASK] failed to create index {name}: {created.status_code} {created.text[:200]}")
+                        ok = False
+                    continue
+                # 既存の索引には項目だけ足す (既にある項目と同じ定義なら何も起きない)
+                upd = requests.put(
+                    f"{url}/{name}/_mapping",
+                    json={"properties": props},
+                    headers={"Content-Type": "application/json"},
+                    timeout=10,
+                )
+                if upd.status_code not in (200, 201):
+                    logger.error(f"[TASK] failed to update mapping {name}: {upd.status_code} {upd.text[:300]}")
+                    ok = False
+            except Exception as e:
+                logger.error(f"[TASK] exception ensuring index {name}: {e}")
+                ok = False
+        _indices_ensured[0] = ok
+
+
+    def _new_task_id() -> str:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return f"task_{ts}_{uuid.uuid4().hex[:8]}"
+
+
+    def _dedupe_task_id(dedupe_key: str) -> str:
+        """dedupe_key から決まる task_id。 同じ鍵は同じ _id になるので、 op_type=create で重複を防げる。"""
+        return "task_d_" + hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[:32]
+
+
+    def _get_doc(index: str, doc_id: str, with_seq: bool = False) -> dict | None:
+        """1 件取得。 無ければ None。 GET の応答には _seq_no と _primary_term が既定で入る
+        (seq_no_primary_term クエリパラメーターは _search 専用で、 GET に付けると 400)。"""
+        r = requests.get(f"{_os_url()}/{index}/_doc/{doc_id}", timeout=5)
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"opensearch get failed: {r.status_code} {r.text[:200]}")
+        body = r.json()
+        if not body.get("found"):
+            return None
+        out = {"_id": body["_id"], **body.get("_source", {})}
+        if with_seq:
+            out["_seq_no"] = body.get("_seq_no")
+            out["_primary_term"] = body.get("_primary_term")
+        return out
+
+
+    def _put_doc_cas(index: str, doc_id: str, doc: dict, seq_no: int, primary_term: int) -> bool:
+        """if_seq_no / if_primary_term 付きで PUT。 成功 True、 競合 (409) False。 他は 502。"""
+        r = requests.put(
+            f"{_os_url()}/{index}/_doc/{doc_id}",
+            params={"if_seq_no": seq_no, "if_primary_term": primary_term},
+            json=doc,
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+        if r.status_code in (200, 201):
+            return True
+        if r.status_code == 409:
+            return False
+        raise HTTPException(status_code=502, detail=f"opensearch cas put failed: {r.status_code} {r.text[:200]}")
+
+
+    def _put_doc(index: str, doc_id: str, doc: dict, create_only: bool = False) -> bool:
+        """PUT。 create_only=True なら既にあるとき False を返す (op_type=create)。"""
+        params = {"op_type": "create"} if create_only else None
+        r = requests.put(
+            f"{_os_url()}/{index}/_doc/{doc_id}",
+            params=params,
+            json=doc,
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+        if r.status_code in (200, 201):
+            return True
+        if create_only and r.status_code == 409:
+            return False
+        raise HTTPException(status_code=502, detail=f"opensearch put failed: {r.status_code} {r.text[:200]}")
+
+
+    def _search(index: str, body: dict) -> dict:
+        r = requests.post(
+            f"{_os_url()}/{index}/_search",
+            json=body,
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"opensearch search failed: {r.status_code} {r.text[:200]}")
+        return r.json()
+
+
+    def _src(doc: dict) -> dict:
+        return {k: v for k, v in doc.items() if not k.startswith("_")}
+
+
+    def _update_cas(task_id: str, mutate, retries: int = 3) -> dict:
+        """読み → mutate(src) → CAS で書く。 競合なら読み直す。 mutate は新しい doc を返すか HTTPException を投げる。"""
+        for _ in range(retries):
+            cur = _get_doc(TASK_QUEUE_INDEX, task_id, with_seq=True)
+            if cur is None:
+                raise HTTPException(status_code=404, detail=f"task not found: {task_id}")
+            new_doc = mutate(_src(cur))
+            new_doc["updated_at"] = _now_utc_iso()
+            if _put_doc_cas(TASK_QUEUE_INDEX, task_id, new_doc, cur["_seq_no"], cur["_primary_term"]):
+                return new_doc
+        raise HTTPException(status_code=409, detail="concurrent update, retry")
+
+
+    def _require_lease(src: dict, lease_token: str) -> None:
+        if src.get("state") != "claimed":
+            raise HTTPException(status_code=409, detail=f"task state != claimed: {src.get('state')}")
+        if src.get("lease_token") != lease_token:
+            raise HTTPException(status_code=409, detail="lease_token 不一致")
+
+
+    # --------------------------------------------------------------------------
+    # 結果の形の検証 (JSON Schema の一部だけ)
+    # --------------------------------------------------------------------------
+
+    _TYPE_CHECK = {
+        "object":  lambda v: isinstance(v, dict),
+        "array":   lambda v: isinstance(v, list),
+        "string":  lambda v: isinstance(v, str),
+        "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number":  lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "boolean": lambda v: isinstance(v, bool),
+        "null":    lambda v: v is None,
+    }
+
+
+    def _validate(value, schema: dict, path: str, errors: list) -> None:
+        if len(errors) >= SCHEMA_ERROR_LIMIT or not isinstance(schema, dict):
+            return
+        t = schema.get("type")
+        if t is not None:
+            types = t if isinstance(t, list) else [t]
+            if not any(_TYPE_CHECK.get(x, lambda v: True)(value) for x in types):
+                errors.append(f"{path or '$'}: 型が {t} ではない ({type(value).__name__})")
+                return
+        if "enum" in schema and value not in schema["enum"]:
+            errors.append(f"{path or '$'}: {schema['enum']} のどれでもない")
+        if isinstance(value, str):
+            if "minLength" in schema and len(value) < int(schema["minLength"]):
+                errors.append(f"{path or '$'}: 文字数が {schema['minLength']} より少ない ({len(value)} 文字)")
+            if "maxLength" in schema and len(value) > int(schema["maxLength"]):
+                errors.append(f"{path or '$'}: 文字数が {schema['maxLength']} を超える ({len(value)} 文字)")
+            if "pattern" in schema:
+                try:
+                    if not re.search(str(schema["pattern"]), value):
+                        errors.append(f"{path or '$'}: 決まった書き方 {schema['pattern']} に合わない (空白だけなど)")
+                except re.error:
+                    pass
+        if isinstance(value, dict):
+            props = schema.get("properties") or {}
+            for k in schema.get("required") or []:
+                if k not in value:
+                    errors.append(f"{path or '$'}: 必須の項目 {k} が無い")
+            if schema.get("additionalProperties") is False:
+                for k in value:
+                    if k not in props:
+                        errors.append(f"{path or '$'}: 余分な項目 {k}")
+            for k, sub in props.items():
+                if k in value:
+                    _validate(value[k], sub, f"{path}.{k}" if path else k, errors)
+        elif isinstance(value, list):
+            if "minItems" in schema and len(value) < int(schema["minItems"]):
+                errors.append(f"{path or '$'}: 件数が {schema['minItems']} より少ない ({len(value)} 件)")
+            if "maxItems" in schema and len(value) > int(schema["maxItems"]):
+                errors.append(f"{path or '$'}: 件数が {schema['maxItems']} を超える ({len(value)} 件)")
+            if isinstance(schema.get("items"), dict):
+                for i, item in enumerate(value):
+                    _validate(item, schema["items"], f"{path}[{i}]", errors)
+
+
+    def validate_result(result_text: str, schema: dict) -> list[str]:
+        """result_text を JSON として読み、 schema に合うか確かめる。 合わない理由の一覧 (空なら合格)。"""
+        try:
+            value = json.loads(result_text)
+        except ValueError as e:
+            head = result_text[:80].replace("\n", " ")
+            return [f"JSON として読めない: {e} (先頭: {head!r})"]
+        errors: list[str] = []
+        _validate(value, schema, "", errors)
+        return errors
+
+
+    # --------------------------------------------------------------------------
+    # claim
+    # --------------------------------------------------------------------------
+
+    def _claim_candidates(queue: str, group: str | None = None) -> list[dict]:
+        """pending と、 lease 切れの claimed を候補に。 古い順。 group を渡すとその group の課題だけ。"""
+        now = _now_utc_iso()
+        filt = [{"term": {"queue": queue}}]
+        if group:
+            filt.append({"term": {"group": group}})
+        body = {
+            "size": CLAIM_CANDIDATE_SIZE,
+            "sort": [{"created_at": "asc"}],
+            "seq_no_primary_term": True,
+            "query": {
+                "bool": {
+                    "filter": filt,
+                    "should": [
+                        {"term": {"state": "pending"}},
+                        {"bool": {"must": [
+                            {"term": {"state": "claimed"}},
+                            {"range": {"lease_until": {"lt": now}}},
+                        ]}},
+                    ],
+                    "minimum_should_match": 1,
+                }
+            },
+        }
+        res = _search(TASK_QUEUE_INDEX, body)
+        out = []
+        for h in res.get("hits", {}).get("hits", []):
+            out.append({"_id": h["_id"], **h["_source"], "_seq_no": h["_seq_no"], "_primary_term": h["_primary_term"]})
+        return out
+
+
+    def _try_claim(queue: str, worker_id: str, lease_minutes: int, group: str | None = None) -> dict | None:
+        """候補を古い順に 1 件 claim する。 競合は次候補へ。 max_attempts 超過は failed に落として次候補へ。
+        回答を受けて pending に戻った課題は試行に数えない (resume_after_answer)。
+        group を渡すとその group の課題だけを取り、 取った group を claim_group に残す (submit の次取得に使う)。"""
+        for cand in _claim_candidates(queue, group):
+            task_id = cand["_id"]
+            src = _src(cand)
+            resumed = bool(src.get("resume_after_answer"))
+            if (not resumed and src.get("state") == "claimed"
+                    and _progress_count(src) > int(src.get("claim_progress") or 0)):
+                # lease 切れでも、 前回の取得の後に前進していれば試行に数えない
+                resumed = True
+            next_attempts = int(src.get("attempts") or 0) + (0 if resumed else 1)
+            if next_attempts > int(src.get("max_attempts") or 3):
+                failed_doc = {**src, "state": "failed", "lease_owner": None, "lease_token": None,
+                              "lease_until": None, "updated_at": _now_utc_iso()}
+                _put_doc_cas(TASK_QUEUE_INDEX, task_id, failed_doc, cand["_seq_no"], cand["_primary_term"])
+                continue
+            new_doc = {
+                **src,
+                "state": "claimed",
+                "lease_owner": worker_id,
+                "lease_token": uuid.uuid4().hex,
+                "lease_until": _future_utc_iso(lease_minutes),
+                "attempts": max(next_attempts, 1),
+                "resume_after_answer": False,
+                "claim_progress": _progress_count(src),
+                "claim_group": group or None,
+                "updated_at": _now_utc_iso(),
+            }
+            if _put_doc_cas(TASK_QUEUE_INDEX, task_id, new_doc, cand["_seq_no"], cand["_primary_term"]):
+                return _worker_view({**new_doc, "task_id": task_id})
+        return None
+
+
+    def _claim_wait(queue: str, worker_id: str, lease_minutes: int, group: str | None, wait_sec: int) -> dict | None:
+        """claim を試し、 空なら wait_sec 秒まで間隔をおいて試し直す。 待つのは group 指定のときだけ
+        (group の無い取得はキュー全体が対象なので、 空なら空と返す)。"""
+        task = _try_claim(queue, worker_id, lease_minutes, group)
+        if task is not None or not group:
+            return task
+        deadline = time.monotonic() + max(0, min(int(wait_sec or 0), CLAIM_WAIT_MAX_SEC))
+        while time.monotonic() < deadline:
+            time.sleep(min(CLAIM_WAIT_POLL_SEC, max(deadline - time.monotonic(), 0)))
+            task = _try_claim(queue, worker_id, lease_minutes, group)
+            if task is not None:
+                return task
+        return None
+
+
+    def _progress_count(src: dict) -> int:
+        """前進の目安: 経過の記録の件数 + 送った分の件数。"""
+        return len(src.get("progress_log") or []) + len(src.get("result_parts") or [])
+
+
+    def _parts_text(src: dict) -> str:
+        return "".join(str(p.get("text") or "") for p in (src.get("result_parts") or []))
+
+
+    def _worker_view(task: dict) -> dict:
+        """claim の返事用。 送った分の本文は持たせず、 件数・文字数・末尾だけにする。"""
+        out = dict(task)
+        parts = out.pop("result_parts", None) or []
+        text = "".join(str(p.get("text") or "") for p in parts)
+        out["parts_summary"] = {"count": len(parts), "chars": len(text), "tail": text[-PARTS_TAIL_CHARS:]}
+        return out
+
+
+    def _count_by_state(queue: str | None) -> dict:
+        filt = [{"term": {"queue": queue}}] if queue else []
+        body = {
+            "size": 0,
+            "query": {"bool": {"filter": filt}} if filt else {"match_all": {}},
+            "aggs": {"by_state": {"terms": {"field": "state", "size": 20}}},
+        }
+        res = _search(TASK_QUEUE_INDEX, body)
+        out = {s: 0 for s in STATES}
+        for b in res.get("aggregations", {}).get("by_state", {}).get("buckets", []):
+            out[b["key"]] = b["doc_count"]
+        out["total"] = sum(out.values())
+        return out
+
+
+    # --------------------------------------------------------------------------
+    # エンドポイント
+    # --------------------------------------------------------------------------
+
+    def _create_existing(task_id: str, doc: dict, group: str) -> dict:
+        """同じ dedupe_key の課題が既にあったときの扱い。
+        - 取り消し済みなら、 新しい指示本文・形・group で pending に戻す (中断した依頼を再開したときの積み直し)
+        - group が無ければ group を付ける (group の導入前に積まれた課題)
+        - それ以外 (完了済みなど) はそのまま返す。 完了済みの結果はそのまま使える"""
+        for _ in range(3):
+            cur = _get_doc(TASK_QUEUE_INDEX, task_id, with_seq=True)
+            if cur is None:
+                if _put_doc(TASK_QUEUE_INDEX, task_id, doc, create_only=True):
+                    return {"ok": True, "task_id": task_id, "existing": False, "state": "pending"}
+                continue
+            src = _src(cur)
+            state = src.get("state")
+            if state == "cancelled":
+                if src.get("no_revive"):
+                    # 明示的な取り消し (cancel の prevent_revive=True) は、 次に同じ dedupe_key で
+                    # create が呼ばれても pending に戻さない。 「再開」 側が /core/taskq/clear_no_revive で
+                    # 外してから再度 create を呼ぶ想定。
+                    return {"ok": True, "task_id": task_id, "existing": True, "state": "cancelled"}
+                revived = {**doc, "created_at": src.get("created_at") or doc["created_at"],
+                           "progress_log": list(src.get("progress_log") or [])[-MAX_PROGRESS_LOG:],
+                           "updated_at": _now_utc_iso()}
+                if _put_doc_cas(TASK_QUEUE_INDEX, task_id, revived, cur["_seq_no"], cur["_primary_term"]):
+                    logger.info(f"[TASK] revived cancelled task: {task_id}")
+                    return {"ok": True, "task_id": task_id, "existing": True, "revived": True, "state": "pending"}
+                continue
+            if group and not src.get("group"):
+                tagged = {**src, "group": group, "updated_at": _now_utc_iso()}
+                if not _put_doc_cas(TASK_QUEUE_INDEX, task_id, tagged, cur["_seq_no"], cur["_primary_term"]):
+                    continue
+            return {"ok": True, "task_id": task_id, "existing": True, "state": state}
+        raise HTTPException(status_code=409, detail="concurrent update, retry")
+
+
+    @router.post("/core/taskq/create")
+    def task_create(request: dict):
+        """課題を積む。 queue と instruction は必須。
+        dedupe_key: 同じ鍵の課題が既にあれば作らず、 その task_id を existing=True で返す。
+        response_schema: 結果の JSON の形 (submit 時に確かめる)。
+        返り値: {ok, task_id, existing, state}"""
+        _ensure_indices()
+        queue = str(request.get("queue") or "").strip()
+        instruction = str(request.get("instruction") or "").strip()
+        if not queue or not instruction:
+            raise HTTPException(status_code=400, detail="queue と instruction は必須")
+        schema = request.get("response_schema")
+        if schema is not None and not isinstance(schema, dict):
+            raise HTTPException(status_code=400, detail="response_schema は JSON の object で渡す")
+        dedupe_key = str(request.get("dedupe_key") or "").strip()
+        group = str(request.get("group") or "").strip()
+        task_id = _dedupe_task_id(dedupe_key) if dedupe_key else _new_task_id()
+        now = _now_utc_iso()
+        doc = {
+            "task_id": task_id,
+            "queue": queue,
+            "instruction": instruction,
+            "input_refs": list(request.get("input_refs") or []),
+            "output_target": str(request.get("output_target") or ""),
+            "state": "pending",
+            "lease_owner": None,
+            "lease_token": None,
+            "lease_until": None,
+            "attempts": 0,
+            "max_attempts": int(request.get("max_attempts") or 3),
+            "created_by": str(request.get("created_by") or ""),
+            "parent_task_id": str(request.get("parent_task_id") or "") or None,
+            "dedupe_key": dedupe_key or None,
+            "op": str(request.get("op") or "") or None,
+            "group": group or None,
+            "response_schema_json": json.dumps(schema, ensure_ascii=False) if schema is not None else None,
+            "resume_after_answer": False,
+            "question": None,
+            "qa": [],
+            "progress_log": [],
+            "result_parts": [],
+            "pause_note": None,
+            "paused_at": None,
+            "pauses": 0,
+            "claim_progress": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+        if _put_doc(TASK_QUEUE_INDEX, task_id, doc, create_only=bool(dedupe_key)):
+            return {"ok": True, "task_id": task_id, "existing": False, "state": "pending"}
+        return _create_existing(task_id, doc, group)
+
+
+    @router.post("/core/taskq/claim")
+    def task_claim(request: dict):
+        """queue から 1 件 claim。 返り値: {ok, task} (空なら task=None)。
+        group: 渡すとその group の課題だけ。 wait_sec: group 指定時、 空ならこの秒数まで待つ (上限 CLAIM_WAIT_MAX_SEC)。"""
+        _ensure_indices()
+        queue = str(request.get("queue") or "").strip()
+        worker_id = str(request.get("worker_id") or "").strip()
+        if not queue or not worker_id:
+            raise HTTPException(status_code=400, detail="queue と worker_id は必須")
+        lease_minutes = int(request.get("lease_minutes") or DEFAULT_LEASE_MINUTES)
+        group = str(request.get("group") or "").strip() or None
+        wait_sec = int(request.get("wait_sec") or 0)
+        return {"ok": True, "task": _claim_wait(queue, worker_id, lease_minutes, group, wait_sec)}
+
+
+    @router.post("/core/taskq/input")
+    def task_input(request: dict):
+        """指示本文を offset から limit 文字だけ返す。 返り値: {ok, text, offset, next_offset, total}。
+        next_offset が None なら最後まで読んだ。 lease は問わない (読むだけ)。"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=400, detail="task_id は必須")
+        offset = max(int(request.get("offset") or 0), 0)
+        limit = min(max(int(request.get("limit") or INPUT_PAGE_DEFAULT), 1), INPUT_PAGE_MAX)
+        cur = _get_doc(TASK_QUEUE_INDEX, task_id)
+        if cur is None:
+            raise HTTPException(status_code=404, detail=f"task not found: {task_id}")
+        text = str(cur.get("instruction") or "")
+        end = min(offset + limit, len(text))
+        return {"ok": True, "text": text[offset:end], "offset": offset,
+                "next_offset": end if end < len(text) else None, "total": len(text)}
+
+
+    @router.post("/core/taskq/submit_part")
+    def task_submit_part(request: dict):
+        """大きな結果を何回かに分けて送る。 part を順に積み、 submit(from_parts=True) で結合する。
+        返り値: {ok, parts, chars}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        part = request.get("part")
+        if not task_id or not lease_token or not isinstance(part, str):
+            raise HTTPException(status_code=400, detail="task_id / lease_token / part (文字列) は必須")
+
+        def mutate(src):
+            _require_lease(src, lease_token)
+            parts = list(src.get("result_parts") or [])
+            if len(parts) >= MAX_RESULT_PARTS:
+                raise HTTPException(status_code=413, detail=f"分割は {MAX_RESULT_PARTS} 回まで")
+            parts.append({"text": part, "at": _now_utc_iso()})
+            return {**src, "result_parts": parts}
+
+        doc = _update_cas(task_id, mutate)
+        parts = doc.get("result_parts") or []
+        return {"ok": True, "parts": len(parts), "chars": sum(len(p.get("text") or "") for p in parts)}
+
+
+    @router.post("/core/taskq/submit")
+    def task_submit(request: dict):
+        """結果を保管して task_queue を done / failed / needs_human に遷移させ、 同じ返事に次の課題を同梱する。
+        body: task_id, lease_token, result, status (done/failed/needs_human), model, tokens, cost_usd,
+              next_queue, worker_id,
+              from_parts (True なら submit_part で積んだ分を先頭に連結し、 その後ろに result を付ける)
+        status=done で課題が response_schema を持つときは、 結果を JSON として確かめ、 合わなければ
+        422 {schema_errors} を返す (課題は claimed のまま。 直して出し直せる)。
+        返り値: {ok, next_task}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        result_text = request.get("result")
+        status = str(request.get("status") or "done").strip()
+        from_parts = bool(request.get("from_parts"))
+        if not task_id or not lease_token or result_text is None:
+            raise HTTPException(status_code=400, detail="task_id / lease_token / result は必須")
+        if status not in ("done", "failed", "needs_human"):
+            raise HTTPException(status_code=400, detail=f"status 不正: {status}")
+
+        current = _get_doc(TASK_QUEUE_INDEX, task_id, with_seq=True)
+        if current is None:
+            raise HTTPException(status_code=404, detail=f"task not found: {task_id}")
+        src = _src(current)
+        _require_lease(src, lease_token)
+
+        full = str(result_text)
+        if from_parts:
+            full = "".join(str(p.get("text") or "") for p in (src.get("result_parts") or [])) + full
+
+        if status != "done" and src.get("response_schema_json"):
+            # 結果の形の JSON を done 以外で出すと形の検証を通らない。 中身の無い結果がすり抜けないように断る
+            try:
+                as_json = json.loads(full)
+            except ValueError:
+                as_json = None
+            if isinstance(as_json, dict):
+                raise HTTPException(status_code=422, detail={
+                    "message": ("結果の形の JSON は status=done で出してください。 done で出せない理由があるなら、"
+                                " JSON ではなく理由を文章で書いて needs_human か failed で出してください (課題は claimed のまま)。"),
+                    "chars": len(full),
+                })
+
+        if status == "done" and src.get("response_schema_json"):
+            try:
+                schema = json.loads(src["response_schema_json"])
+            except ValueError:
+                schema = None
+            if isinstance(schema, dict):
+                errors = validate_result(full, schema)
+                if errors:
+                    raise HTTPException(status_code=422, detail={
+                        "message": "結果の JSON が決まった形に合いません。 直して出し直してください (課題は claimed のまま)。",
+                        "schema_errors": errors,
+                        "chars": len(full),
+                    })
+
+        _put_doc(TASK_RESULTS_INDEX, task_id, {
+            "task_id": task_id,
+            "result": full,
+            "status": status,
+            "model": str(request.get("model") or ""),
+            "tokens": request.get("tokens"),
+            "cost_usd": request.get("cost_usd"),
+            "finished_at": _now_utc_iso(),
+        })
+
+        def mutate(s):
+            if s.get("lease_token") != lease_token:
+                raise HTTPException(status_code=409, detail="lease_token 不一致")
+            return {**s, "state": status, "lease_owner": None, "lease_token": None,
+                    "lease_until": None, "result_parts": []}
+
+        _update_cas(task_id, mutate)
+
+        next_queue = str(request.get("next_queue") or src.get("queue") or "").strip()
+        worker_id = str(request.get("worker_id") or src.get("lease_owner") or "").strip()
+        # 次の課題: claim を group で絞っていたなら、 同じキューのあいだは同じ group に限る
+        next_group = src.get("claim_group") if next_queue == src.get("queue") else None
+        wait_sec = int(request.get("wait_sec") or 0)
+        next_task = None
+        if next_queue and worker_id:
+            next_task = _claim_wait(next_queue, worker_id, DEFAULT_LEASE_MINUTES, next_group, wait_sec)
+        return {"ok": True, "next_task": next_task, "next_group": next_group}
+
+
+    @router.post("/core/taskq/log")
+    def task_log(request: dict):
+        """途中経過を 1 行追記する (lease を持つ worker だけ)。 返り値: {ok, entries}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        message = str(request.get("message") or "").strip()
+        if not task_id or not lease_token or not message:
+            raise HTTPException(status_code=400, detail="task_id / lease_token / message は必須")
+
+        def mutate(src):
+            _require_lease(src, lease_token)
+            log = list(src.get("progress_log") or [])
+            log.append({"at": _now_utc_iso(), "message": message[:4000]})
+            return {**src, "progress_log": log[-MAX_PROGRESS_LOG:]}
+
+        doc = _update_cas(task_id, mutate)
+        return {"ok": True, "entries": len(doc.get("progress_log") or [])}
+
+
+    @router.post("/core/taskq/ask")
+    def task_ask(request: dict):
+        """人に質問して waiting_user で待つ。 lease は外す (回答後に claim し直す)。 返り値: {ok}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        question = str(request.get("question") or "").strip()
+        if not task_id or not lease_token or not question:
+            raise HTTPException(status_code=400, detail="task_id / lease_token / question は必須")
+
+        def mutate(src):
+            _require_lease(src, lease_token)
+            qa = list(src.get("qa") or [])
+            qa.append({"question": question, "asked_at": _now_utc_iso(), "answer": None, "answered_at": None})
+            return {**src, "state": "waiting_user", "question": question, "qa": qa,
+                    "lease_owner": None, "lease_token": None, "lease_until": None}
+
+        _update_cas(task_id, mutate)
+        return {"ok": True}
+
+
+    @router.post("/core/taskq/answer")
+    def task_answer(request: dict):
+        """waiting_user の課題に答え、 pending に戻す。 次の claim は試行に数えない。 返り値: {ok}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        answer = str(request.get("answer") or "").strip()
+        if not task_id or not answer:
+            raise HTTPException(status_code=400, detail="task_id と answer は必須")
+
+        def mutate(src):
+            if src.get("state") != "waiting_user":
+                raise HTTPException(status_code=409, detail=f"task state != waiting_user: {src.get('state')}")
+            qa = list(src.get("qa") or [])
+            if qa and qa[-1].get("answer") is None:
+                qa[-1] = {**qa[-1], "answer": answer, "answered_at": _now_utc_iso()}
+            else:
+                qa.append({"question": src.get("question"), "asked_at": None,
+                           "answer": answer, "answered_at": _now_utc_iso()})
+            return {**src, "state": "pending", "question": None, "qa": qa, "resume_after_answer": True}
+
+        _update_cas(task_id, mutate)
+        return {"ok": True}
+
+
+    @router.post("/core/taskq/result")
+    def task_result(request: dict):
+        """課題の状態と結果を返す。 指示本文は長さだけ (本文は /core/taskq/input)。
+        返り値: {ok, task, result}  result は task_results の doc か None"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=400, detail="task_id は必須")
+        cur = _get_doc(TASK_QUEUE_INDEX, task_id)
+        if cur is None:
+            raise HTTPException(status_code=404, detail=f"task not found: {task_id}")
+        task = _src(cur)
+        task["task_id"] = task_id
+        task["instruction_chars"] = len(str(task.pop("instruction", "") or ""))
+        task.pop("lease_token", None)
+        task.pop("response_schema_json", None)
+        parts = task.pop("result_parts", None) or []
+        task["result_parts"] = len(parts)
+        res = _get_doc(TASK_RESULTS_INDEX, task_id)
+        if res is not None:
+            res = _src(res)
+        return {"ok": True, "task": task, "result": res}
+
+
+    @router.post("/core/taskq/cancel")
+    def task_cancel(request: dict):
+        """課題を中止する (pending / claimed / waiting_user / needs_human のとき)。
+        task_id を渡すとその 1 件 (返り値: {ok, state})。
+        task_id を省いて queue と group を渡すと、 その group の中止できる課題を全部 (返り値: {ok, cancelled, task_ids})。
+        group の代わりに group_prefix を渡すと、 group がその文字列で始まる課題を全部 (例: "12@" で依頼 12 の全対象)。
+        prevent_revive=True を渡すと、 課題に no_revive フラグを立て、 次の create で pending に戻るのを
+        抑制する (「再開」 側が /core/taskq/clear_no_revive で外すまで cancelled のまま残る)。"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        reason = str(request.get("reason") or "").strip()
+        prevent_revive = bool(request.get("prevent_revive"))
+
+        def mutate(src):
+            if src.get("state") not in CANCELLABLE:
+                raise HTTPException(status_code=409, detail=f"中止できない状態: {src.get('state')}")
+            out = {**src, "state": "cancelled", "cancel_reason": reason or None,
+                   "lease_owner": None, "lease_token": None, "lease_until": None}
+            if prevent_revive:
+                out["no_revive"] = True
+            return out
+
+        if task_id:
+            doc = _update_cas(task_id, mutate)
+            return {"ok": True, "state": doc["state"]}
+
+        queue = str(request.get("queue") or "").strip()
+        group = str(request.get("group") or "").strip()
+        group_prefix = str(request.get("group_prefix") or "").strip()
+        if not queue or not (group or group_prefix):
+            raise HTTPException(status_code=400, detail="task_id か、 queue と group (または group_prefix) の組が必須")
+        group_filter = {"term": {"group": group}} if group else {"prefix": {"group": group_prefix}}
+        res = _search(TASK_QUEUE_INDEX, {
+            "size": GROUP_CANCEL_MAX,
+            "_source": False,
+            "query": {"bool": {"filter": [
+                {"term": {"queue": queue}},
+                group_filter,
+                {"terms": {"state": list(CANCELLABLE)}},
+            ]}},
+        })
+        done_ids = []
+        for h in res.get("hits", {}).get("hits", []):
+            try:
+                _update_cas(h["_id"], mutate)
+                done_ids.append(h["_id"])
+            except HTTPException as e:
+                if e.status_code not in (404, 409):
+                    raise
+        return {"ok": True, "cancelled": len(done_ids), "task_ids": done_ids}
+
+
+    @router.post("/core/taskq/clear_no_revive")
+    def clear_no_revive(request: dict):
+        """cancelled 課題の no_revive フラグを外す (queue + group または group_prefix 指定)。
+        「中断された依頼を再開した」 ときに呼ぶと、 次の create で既存の cancelled が pending に戻せる。
+        no_revive が立っていない課題は触らない。 返り値: {ok, cleared, task_ids}。"""
+        _ensure_indices()
+        queue = str(request.get("queue") or "").strip()
+        group = str(request.get("group") or "").strip()
+        group_prefix = str(request.get("group_prefix") or "").strip()
+        if not queue or not (group or group_prefix):
+            raise HTTPException(status_code=400, detail="queue と group (または group_prefix) が必須")
+        group_filter = {"term": {"group": group}} if group else {"prefix": {"group": group_prefix}}
+        res = _search(TASK_QUEUE_INDEX, {
+            "size": GROUP_CANCEL_MAX,
+            "_source": False,
+            "query": {"bool": {"filter": [
+                {"term": {"queue": queue}},
+                group_filter,
+                {"term": {"state": "cancelled"}},
+                {"term": {"no_revive": True}},
+            ]}},
+        })
+
+        def mutate(src):
+            return {**src, "no_revive": False}
+
+        done_ids = []
+        for h in res.get("hits", {}).get("hits", []):
+            try:
+                _update_cas(h["_id"], mutate)
+                done_ids.append(h["_id"])
+            except HTTPException as e:
+                if e.status_code not in (404, 409):
+                    raise
+        return {"ok": True, "cleared": len(done_ids), "task_ids": done_ids}
+
+
+    @router.post("/core/taskq/heartbeat")
+    def task_heartbeat(request: dict):
+        """lease を lease_minutes 分だけ現在時刻から延長。"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        lease_minutes = int(request.get("lease_minutes") or DEFAULT_LEASE_MINUTES)
+        if not task_id or not lease_token:
+            raise HTTPException(status_code=400, detail="task_id と lease_token は必須")
+
+        def mutate(src):
+            _require_lease(src, lease_token)
+            return {**src, "lease_until": _future_utc_iso(lease_minutes)}
+
+        doc = _update_cas(task_id, mutate)
+        return {"ok": True, "lease_until": doc["lease_until"]}
+
+
+    @router.post("/core/taskq/release")
+    def task_release(request: dict):
+        """lease を解き、 state=pending に戻す。"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        if not task_id or not lease_token:
+            raise HTTPException(status_code=400, detail="task_id と lease_token は必須")
+
+        def mutate(src):
+            if src.get("lease_token") != lease_token:
+                raise HTTPException(status_code=409, detail="lease_token 不一致")
+            return {**src, "state": "pending", "lease_owner": None, "lease_token": None, "lease_until": None}
+
+        _update_cas(task_id, mutate)
+        return {"ok": True}
+
+
+    @router.post("/core/taskq/pause")
+    def task_pause(request: dict):
+        """作業を途中で止める。 中断のメモを残し、 経過にも 1 行足して pending に戻す。
+        送った分 (submit_part) と経過はそのまま残る。 次の claim は試行に数えない。
+        返り値: {ok, pauses, parts, chars}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        lease_token = str(request.get("lease_token") or "").strip()
+        note = str(request.get("note") or "").strip()
+        if not task_id or not lease_token or not note:
+            raise HTTPException(status_code=400, detail="task_id / lease_token / note は必須")
+
+        def mutate(src):
+            _require_lease(src, lease_token)
+            pauses = int(src.get("pauses") or 0) + 1
+            if pauses > MAX_PAUSES:
+                raise HTTPException(status_code=409, detail=f"中断は {MAX_PAUSES} 回まで。 needs_human で提出すること")
+            now = _now_utc_iso()
+            log = list(src.get("progress_log") or [])
+            log.append({"at": now, "message": f"[中断 {pauses} 回目] {note[:4000]}"})
+            return {**src, "state": "pending", "lease_owner": None, "lease_token": None, "lease_until": None,
+                    "pause_note": note[:20000], "paused_at": now, "pauses": pauses,
+                    "progress_log": log[-MAX_PROGRESS_LOG:], "resume_after_answer": True}
+
+        doc = _update_cas(task_id, mutate)
+        text = _parts_text(doc)
+        return {"ok": True, "pauses": doc.get("pauses"), "parts": len(doc.get("result_parts") or []), "chars": len(text)}
+
+
+    @router.post("/core/taskq/parts")
+    def task_parts(request: dict):
+        """送った分を連結し、 offset から limit 文字だけ返す。 lease は問わない (読むだけ)。
+        返り値: {ok, text, offset, next_offset, total, count}"""
+        _ensure_indices()
+        task_id = str(request.get("task_id") or "").strip()
+        if not task_id:
+            raise HTTPException(status_code=400, detail="task_id は必須")
+        offset = max(int(request.get("offset") or 0), 0)
+        limit = min(max(int(request.get("limit") or INPUT_PAGE_DEFAULT), 1), INPUT_PAGE_MAX)
+        cur = _get_doc(TASK_QUEUE_INDEX, task_id)
+        if cur is None:
+            raise HTTPException(status_code=404, detail=f"task not found: {task_id}")
+        src = _src(cur)
+        text = _parts_text(src)
+        end = min(offset + limit, len(text))
+        return {"ok": True, "text": text[offset:end], "offset": offset,
+                "next_offset": end if end < len(text) else None, "total": len(text),
+                "count": len(src.get("result_parts") or [])}
+
+
+    @router.post("/core/taskq/list")
+    def task_list(request: dict):
+        """キューの状態を集計。 queue を省略すると全キュー横断。
+        with_questions=True なら waiting_user の課題の質問も返す。"""
+        _ensure_indices()
+        queue = str(request.get("queue") or "").strip() or None
+        out = {"ok": True, "queue": queue, "counts": _count_by_state(queue)}
+        if request.get("with_questions"):
+            filt = [{"term": {"state": "waiting_user"}}]
+            if queue:
+                filt.append({"term": {"queue": queue}})
+            res = _search(TASK_QUEUE_INDEX, {"size": 50, "sort": [{"updated_at": "asc"}],
+                                             "_source": ["task_id", "queue", "question", "op", "updated_at"],
+                                             "query": {"bool": {"filter": filt}}})
+            out["questions"] = [{"task_id": h["_id"], **h["_source"]} for h in res.get("hits", {}).get("hits", [])]
+        return out

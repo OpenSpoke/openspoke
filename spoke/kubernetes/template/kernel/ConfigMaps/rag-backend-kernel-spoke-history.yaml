@@ -1,0 +1,262 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-spoke-history
+  namespace: rag-spoke
+data:
+  spoke_history.py: |
+    """spoke_history.py
+    ====================================================================
+    spoke_recorder が蓄積した履歴を検索する read-only REST エンドポイント。
+
+    エンドポイント (prefix=/core/history):
+        GET /core/history/pod_events        Pod 状態変化 (restart / phase / image)
+        GET /core/history/deployment_events Deployment 変化 (image / replicas / restart)
+        GET /core/history/configmap_events  ConfigMap ハッシュ変化
+        GET /core/history/node_events       Node ready 状態変化
+        GET /core/history/bundle_events     Fleet Bundle / BundleDeployment 変化
+        GET /core/history/k8s_events        K8s Warning event
+        GET /core/history/timeline          全 index を時系列マージ
+
+    すべて `since_seconds` (default 3600) と `limit` (default 100、max 500) を受け付ける。
+    `namespace` / `name` / `kind` / `reason` で追加フィルタ可能。
+
+    main.py からの取り込み:
+        from spoke_history import router as _spoke_history_router
+        app.include_router(_spoke_history_router)
+    """
+    from __future__ import annotations
+
+    import logging
+    import os
+    from datetime import datetime, timedelta, timezone
+    from typing import Any, Dict, List, Optional
+
+    import httpx
+    from fastapi import APIRouter, HTTPException, Query
+
+    logger = logging.getLogger("spoke_history")
+    router = APIRouter()
+
+    _OS_URL = os.environ.get("OPENSEARCH_URL", "http://opensearch.rag-spoke.svc.cluster.local:9200")
+
+    # インデックス名 (spoke_recorder と同期させておく)
+    IDX_POD = "spoke_pod_events"
+    IDX_DEPLOYMENT = "spoke_deployment_events"
+    IDX_CONFIGMAP = "spoke_configmap_events"
+    IDX_NODE = "spoke_node_events"
+    IDX_BUNDLE = "spoke_bundle_events"
+    IDX_K8S_EVENT = "spoke_k8s_events"
+
+    _MAX_LIMIT = 500
+    _DEFAULT_LIMIT = 100
+    _DEFAULT_SINCE_SEC = 3600
+    _MAX_SINCE_SEC = 60 * 60 * 24 * 90  # 90 日
+
+
+    def _iso_since(since_seconds: int) -> str:
+        """N 秒前の ISO 8601 UTC 文字列。"""
+        t = datetime.now(timezone.utc) - timedelta(seconds=since_seconds)
+        return t.isoformat()
+
+
+    def _validate_since(since_seconds: int) -> int:
+        if since_seconds <= 0:
+            raise HTTPException(status_code=400, detail="since_seconds must be positive")
+        if since_seconds > _MAX_SINCE_SEC:
+            raise HTTPException(status_code=400, detail=f"since_seconds exceeds max ({_MAX_SINCE_SEC})")
+        return since_seconds
+
+
+    def _validate_limit(limit: int) -> int:
+        if limit <= 0:
+            raise HTTPException(status_code=400, detail="limit must be positive")
+        if limit > _MAX_LIMIT:
+            return _MAX_LIMIT
+        return limit
+
+
+    def _build_filters(
+        since_seconds: int,
+        namespace: str = "",
+        name: str = "",
+        kind: str = "",
+        reason: str = "",
+    ) -> List[Dict[str, Any]]:
+        """OpenSearch bool.filter 用の clause リストを組み立てる。"""
+        filters: List[Dict[str, Any]] = [
+            {"range": {"timestamp": {"gte": _iso_since(since_seconds)}}}
+        ]
+        if namespace:
+            filters.append({"term": {"namespace": namespace}})
+        if name:
+            filters.append({"term": {"name": name}})
+        if kind:
+            filters.append({"term": {"kind": kind}})
+        if reason:
+            # reason は substring 検索
+            filters.append({"wildcard": {"reason": f"*{reason}*"}})
+        return filters
+
+
+    async def _search(
+        index: str,
+        filters: List[Dict[str, Any]],
+        limit: int,
+        sort_field: str = "timestamp",
+        sort_order: str = "desc",
+    ) -> Dict[str, Any]:
+        body = {
+            "query": {"bool": {"filter": filters}},
+            "sort": [{sort_field: sort_order}],
+            "size": limit,
+            "track_total_hits": True,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as c:
+                r = await c.post(f"{_OS_URL}/{index}/_search", json=body)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"opensearch unavailable: {e}")
+        if r.status_code == 404:
+            # index が未作成: 空結果として返す
+            return {"total": 0, "hits": []}
+        if r.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"opensearch error {r.status_code}: {r.text[:200]}")
+        body = r.json()
+        hits = body.get("hits", {})
+        total = hits.get("total", {})
+        if isinstance(total, dict):
+            total_val = total.get("value", 0)
+        else:
+            total_val = int(total)
+        return {
+            "total": total_val,
+            "hits": [{"_id": h.get("_id"), **h.get("_source", {})} for h in hits.get("hits", [])],
+        }
+
+
+    # ── 個別 index REST ──
+    @router.get("/core/history/pod_events")
+    async def query_pod_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC, description="何秒前まで遡るか"),
+        namespace: str = Query("", description="namespace 完全一致"),
+        name: str = Query("", description="pod name 完全一致"),
+        kind: str = Query("", description="snapshot / change"),
+        reason: str = Query("", description="reason substring 検索 (restart 等)"),
+        limit: int = Query(_DEFAULT_LIMIT, description="最大件数 (max 500)"),
+    ) -> Dict[str, Any]:
+        """Pod state 変化を新しい順で返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, namespace, name, kind, reason)
+        return await _search(IDX_POD, filters, lim)
+
+
+    @router.get("/core/history/deployment_events")
+    async def query_deployment_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        namespace: str = Query(""),
+        name: str = Query(""),
+        kind: str = Query(""),
+        reason: str = Query(""),
+        limit: int = Query(_DEFAULT_LIMIT),
+    ) -> Dict[str, Any]:
+        """Deployment 変化 (image tag / replicas / restarted-at bump 等) を返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, namespace, name, kind, reason)
+        return await _search(IDX_DEPLOYMENT, filters, lim)
+
+
+    @router.get("/core/history/configmap_events")
+    async def query_configmap_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        namespace: str = Query(""),
+        name: str = Query(""),
+        kind: str = Query(""),
+        limit: int = Query(_DEFAULT_LIMIT),
+    ) -> Dict[str, Any]:
+        """ConfigMap のハッシュ変化を返す (中身は保存されていない)。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, namespace, name, kind, "")
+        return await _search(IDX_CONFIGMAP, filters, lim)
+
+
+    @router.get("/core/history/node_events")
+    async def query_node_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        name: str = Query(""),
+        kind: str = Query(""),
+        limit: int = Query(_DEFAULT_LIMIT),
+    ) -> Dict[str, Any]:
+        """Node ready 状態変化を返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, "", name, kind, "")
+        return await _search(IDX_NODE, filters, lim)
+
+
+    @router.get("/core/history/bundle_events")
+    async def query_bundle_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        namespace: str = Query(""),
+        name: str = Query(""),
+        kind: str = Query(""),
+        reason: str = Query(""),
+        limit: int = Query(_DEFAULT_LIMIT),
+    ) -> Dict[str, Any]:
+        """Fleet Bundle / BundleDeployment 変化を返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, namespace, name, kind, reason)
+        return await _search(IDX_BUNDLE, filters, lim)
+
+
+    @router.get("/core/history/k8s_events")
+    async def query_k8s_events(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        namespace: str = Query(""),
+        name: str = Query("", description="event name (typically <object>.<hash>)"),
+        reason: str = Query("", description="event reason (OOMKilled 等)"),
+        limit: int = Query(_DEFAULT_LIMIT),
+    ) -> Dict[str, Any]:
+        """K8s Warning 以上の event を返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit)
+        filters = _build_filters(since, namespace, name, "", reason)
+        return await _search(IDX_K8S_EVENT, filters, lim)
+
+
+    @router.get("/core/history/timeline")
+    async def query_timeline(
+        since_seconds: int = Query(_DEFAULT_SINCE_SEC),
+        namespace: str = Query(""),
+        limit_per_index: int = Query(50, description="index ごとの取得上限"),
+    ) -> Dict[str, Any]:
+        """全 index を横断的に取得し、 時系列にマージして返す。"""
+        since = _validate_since(since_seconds)
+        lim = _validate_limit(limit_per_index)
+        filters = _build_filters(since, namespace, "", "", "")
+        results: List[Dict[str, Any]] = []
+        per_index_totals: Dict[str, int] = {}
+        for idx, source_kind in [
+            (IDX_POD, "pod"),
+            (IDX_DEPLOYMENT, "deployment"),
+            (IDX_CONFIGMAP, "configmap"),
+            (IDX_NODE, "node"),
+            (IDX_BUNDLE, "bundle"),
+            (IDX_K8S_EVENT, "k8s_event"),
+        ]:
+            r = await _search(idx, filters, lim)
+            per_index_totals[idx] = r["total"]
+            for hit in r["hits"]:
+                hit["_source_index"] = source_kind
+                results.append(hit)
+        # timestamp desc でマージ
+        results.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+        return {
+            "per_index_total": per_index_totals,
+            "returned": len(results),
+            "hits": results[:lim * 6],
+        }

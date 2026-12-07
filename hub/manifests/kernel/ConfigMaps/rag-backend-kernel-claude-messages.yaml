@@ -1,0 +1,129 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-claude-messages
+  namespace: rag-company1
+data:
+  claude_messages.py: |
+    """
+    claude_messages.py
+    ====================================================================
+    Anthropic Messages API の本文を、そのまま中継する口。
+
+    なぜ要るか
+    --------------------------------------------------------------------
+    アプリの backend は LLM を kernel 経由で呼ぶのが通則。ただし /orchestrate と
+    /core/claude/generate-text は、呼び手が定義した道具 (tools) を渡せない。
+    アプリ (例: WAF の監視) の調査係とチャットは、
+    自前の読むだけの道具を Haiku と何往復かして答えを作るので、どちらにも
+    載らなかった (2026-11-19 調査)。そのために、道具の往復を通す口を足す。
+
+    ここでやること
+    --------------------------------------------------------------------
+    - 受けた body (Messages API の本文: model・max_tokens・system・
+      messages・tools など) を変えずに https://api.anthropic.com/v1/messages
+      へ送り、応答をそのまま返す。道具の実行は呼び手がする (kernel は
+      道具を実行しない)
+    - キーは kernel の保管庫 (main.get_anthropic_client と同じ取得元)。
+      呼び手はキーを持たない
+    - 使った量は main.record_claude_usage で claude_usage に積む
+      (op は呼び手が付ける。例 waf-investigate)
+
+    エンドポイント
+    --------------------------------------------------------------------
+    POST /core/claude/messages
+      { "body": {...Messages API の本文...},
+        "op": "waf-chat", "user_id": "...", "session_id": "...",
+        "timeout": 120 }
+      → Anthropic の応答 JSON そのまま (HTTP の状態も同じ。失敗の本文は
+        先頭 2000 字)
+
+    streaming は扱わない (body.stream は false に固定する)。
+    """
+    from __future__ import annotations
+
+    import logging
+    import sys
+    from typing import Any, Dict
+
+    import requests
+    from fastapi import APIRouter, HTTPException
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import JSONResponse
+
+    logger = logging.getLogger("claude_messages")
+    router = APIRouter()
+
+    _ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+    _ANTHROPIC_VERSION = "2023-06-01"
+
+
+    def _main():
+        #  main.py は `import main` で読み込まれている (Deployment の起動行)。
+        #  ここから import し直すと循環になるので、読み込み済みのものを使う
+        m = sys.modules.get("main")
+        if m is None:
+            raise RuntimeError("kernel main module is not loaded")
+        return m
+
+
+    def _send(body: Dict[str, Any], timeout: float):
+        m = _main()
+        key = m.get_anthropic_client().api_key
+        return requests.post(
+            _ANTHROPIC_URL,
+            json=body,
+            headers={
+                "x-api-key": key,
+                "anthropic-version": _ANTHROPIC_VERSION,
+                "content-type": "application/json",
+            },
+            timeout=timeout,
+        )
+
+
+    @router.post("/core/claude/messages")
+    async def core_claude_messages(request: dict):
+        body = request.get("body")
+        if not isinstance(body, dict) or not body.get("model") or not body.get("messages"):
+            raise HTTPException(status_code=400, detail="body with model and messages is required")
+        body = dict(body)
+        body["stream"] = False
+        op = str(request.get("op") or "messages")
+        try:
+            timeout = float(request.get("timeout") or 120)
+        except (TypeError, ValueError):
+            timeout = 120.0
+        timeout = max(5.0, min(timeout, 600.0))
+
+        try:
+            resp = await run_in_threadpool(_send, body, timeout)
+        except requests.Timeout:
+            raise HTTPException(status_code=504, detail=f"Anthropic did not answer in {timeout:.0f} s")
+        except Exception as e:
+            logger.warning(f"[CLAUDE_MESSAGES] op={op} failed: {type(e).__name__}: {e}")
+            raise HTTPException(status_code=502, detail=f"Anthropic request failed: {type(e).__name__}")
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"type": "error", "error": {"type": "invalid_response", "message": resp.text[:2000]}}
+
+        if resp.status_code == 200 and isinstance(data, dict):
+            usage = data.get("usage") or {}
+            try:
+                _main().record_claude_usage(
+                    op,
+                    usage.get("input_tokens", 0),
+                    usage.get("output_tokens", 0),
+                    model=data.get("model") or body.get("model", ""),
+                    cache_w=usage.get("cache_creation_input_tokens", 0),
+                    cache_r=usage.get("cache_read_input_tokens", 0),
+                    session_id=request.get("session_id"),
+                    user_id=request.get("user_id"),
+                )
+            except Exception as e:
+                logger.warning(f"[CLAUDE_MESSAGES] usage record failed: {type(e).__name__}: {e}")
+        else:
+            logger.warning(f"[CLAUDE_MESSAGES] op={op} model={body.get('model')} HTTP {resp.status_code}")
+        return JSONResponse(status_code=resp.status_code, content=data)

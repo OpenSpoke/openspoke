@@ -1,0 +1,81 @@
+#  イメージを 1 つビルドして Gitea のレジストリに入れる Job。install.sh build が
+#  イメージごとに __NAME__ などを埋めて作る。
+#
+#  作業マシンではなくクラスターの中でビルドする理由:
+#    - ノードと同じ CPU アーキテクチャのイメージができる (作業マシンが Apple Silicon でも困らない)
+#    - Gitea へはクラスターの中の Service に直接 push するので、Cloudflare の
+#      要求本体の大きさの上限に当たらない
+#
+#  BuildKit は privileged で動かす。GKE Autopilot のように privileged の Pod を
+#  許さないクラスターでは動かない (手順書の前提条件を参照)。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: openspoke-build
+  labels:
+    app: openspoke-build
+    openspoke/image: __NAME__
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: openspoke-build
+        openspoke/image: __NAME__
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: fetch
+          image: __GIT_IMAGE__
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              git clone --depth 1 "http://openspoke-admin:${GITEA_TOKEN}@gitea-http.gitea.svc.cluster.local:3000/openspoke/openspoke.git" /work/src
+              echo "source: $(git -C /work/src log -1 --format=%h)"
+          env:
+            - name: GITEA_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openspoke-build-git
+                  key: token
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      containers:
+        - name: buildkit
+          image: __BUILDKIT_IMAGE__
+          command: ["buildctl-daemonless.sh"]
+          args:
+            - build
+            - --frontend=dockerfile.v0
+            - --local=context=/work/src/__CONTEXT__
+            - --local=dockerfile=/work/src/__CONTEXT__
+            - --opt=filename=__DOCKERFILE__
+            - --output=type=image,name=gitea-http.gitea.svc.cluster.local:3000/openspoke/__NAME__:__IMAGE_TAG__,push=true,registry.insecure=true
+          env:
+            - name: DOCKER_CONFIG
+              value: /docker
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: docker
+              mountPath: /docker
+              readOnly: true
+            - name: buildkit
+              mountPath: /var/lib/buildkit
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: buildkit
+          emptyDir: {}
+        - name: docker
+          secret:
+            secretName: openspoke-build-registry
+            items:
+              - key: .dockerconfigjson
+                path: config.json

@@ -1,0 +1,47 @@
+[package]
+name = "tunnel-client"
+version = "0.1.0"
+edition = "2021"
+description = "OpenSpoke spoke -> hub reverse tunnel client (Rust 実装)"
+
+[dependencies]
+# gRPC 双方向ストリーミング + TLS (rustls + webpki-roots)。
+# TLS を rustls 経由にしておくことで、 実行イメージが
+# distroless/cc-debian12:nonroot でも system CA store に依存しない。
+tonic = { version = "0.12", default-features = false, features = [
+    "transport",
+    "codegen",
+    "prost",
+    "tls",
+    "tls-webpki-roots",
+] }
+prost = "0.13"
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "sync",
+    "time",
+    "io-util",
+] }
+tokio-stream = "0.1"
+
+# HTTP proxy モード (Phase 2、 KERNEL_PROXY_LISTEN が指定されたときに起動)。
+# 0.8。 tonic 0.12 と同じ hyper 1.x を共有できる。
+axum = "0.8"
+
+# 構造化ログ。 Go 版の slog JSON handler と同じく stdout に JSON で吐く。
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+[build-dependencies]
+tonic-build = { version = "0.12", default-features = false, features = [
+    "transport",
+    "prost",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,52 @@
+[package]
+name = "tunnel-server"
+version = "0.1.0"
+edition = "2021"
+description = "OpenSpoke hub 側 reverse tunnel server (Rust 実装)"
+
+[dependencies]
+# gRPC 双方向ストリーミング。 tunnel-server はクラスタ内平文で動作するため
+# TLS 機能は不要 (ingress-nginx → grpc_pass 手前で終端される)。
+tonic = { version = "0.12", default-features = false, features = [
+    "transport",
+    "codegen",
+    "prost",
+] }
+prost = "0.13"
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "sync",
+    "time",
+    "io-util",
+] }
+tokio-stream = "0.1"
+
+# 構造化ログ。 Go 版の slog JSON handler と同じく stdout に JSON で吐く。
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+# Prometheus metrics + /metrics /healthz を持つ簡易 HTTP server。
+# tonic 0.12 が hyper 1.x を使うので axum 0.7 (hyper 1.x) と共存できる。
+prometheus = "0.13"
+axum = "0.7"
+
+# nonce 用の乱数 (crypto/rand 相当)
+rand = "0.8"
+
+# Phase 1 アプリケーションスポーク: hub kernel への HTTP proxy 用。
+# tunnel-server → rag-backend-kernel は cluster 内平文なので TLS 機能は不要。
+reqwest = { version = "0.12", default-features = false, features = ["http2"] }
+
+[build-dependencies]
+tonic-build = { version = "0.12", default-features = false, features = [
+    "transport",
+    "prost",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

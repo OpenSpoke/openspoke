@@ -1,0 +1,1278 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gitlab-tools
+  namespace: mcp
+data:
+  gitlab_tools.py: |
+    """
+    GitLab 関連 MCP ツール (分離モジュール、 GitHub と対称)。
+
+    mcp_server.py から register_gitlab_tools(mcp, ensure_kernel_url) を
+    呼ぶことでツールが登録される。 mcp インスタンスと kernel URL 取得関数を
+    引数で受け取り、 mcp_server.py 側のグローバルに依存しない。
+
+    httpx クライアントはモジュールグローバルにせず毎回 async with で
+    生成する (mcp_server の _client が rollout 後に stale keep-alive を
+    抱える既知問題を避けるため。 重要パスは都度生成が安全)。
+
+    typing.Dict / List / Optional は使わない (mcp_server.py と同じ規約。
+    builtin dict / list / "X | None" を使う)。
+
+    GitLab の特徴:
+      - 複数 GitLab host 対応 (gitlab.example.com, gitlab.com, 顧客本番等)
+      - 各 account は gitlab_host プロパティを持つ
+      - tool 呼出し時に gitlab_host 引数で明示指定可
+        (省略時は user の default account を使用)
+    """
+
+    import httpx as _httpx
+
+
+    def register_gitlab_tools(mcp, ensure_kernel_url):
+        """GitLab 系ツールを mcp に登録する (25 tool)。
+
+        Args:
+            mcp: FastMCP インスタンス
+            ensure_kernel_url: () -> str。 KERNEL_URL を検証して返す関数
+                               (未設定なら例外を投げる)。 mcp_server.py の
+                               _ensure_kernel_url をそのまま渡す。
+
+        登録される tool:
+          アカウント管理 (4):
+            add_gitlab_account / list_gitlab_account /
+            update_gitlab_account / delete_gitlab_account
+          ファイル/リポ操作 (8):
+            gitlab_get_file / gitlab_put_file / gitlab_delete_file /
+            gitlab_list_directory / gitlab_apply_str_replace /
+            gitlab_grep_file / gitlab_get_file_range / gitlab_create_repo
+          リポジトリ操作 (13、 2026-10-21 追加):
+            gitlab_list_tree / gitlab_grep_tree / gitlab_copy_file /
+            gitlab_regex_replace / gitlab_str_replace_dryrun /
+            gitlab_apply_str_replace_batch / gitlab_move_block /
+            gitlab_get_outline / gitlab_get_symbol /
+            gitlab_checkpoint_create / gitlab_checkpoint_list /
+            gitlab_checkpoint_delete / gitlab_checkpoint_restore
+
+        ワークフロー / イシュー / プロジェクトは対象外 (利用者の指示)。
+        """
+
+        # ==============================================================
+        # 内部ヘルパ: kernel 経由の POST wrapper
+        # ==============================================================
+        async def _gl_kernel_post(path, body, timeout=60.0):
+            """kernel の指定 path に POST する薄い wrapper。 dict を返す。"""
+            kernel = ensure_kernel_url()
+            async with _httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(kernel + path, json=body)
+            r.raise_for_status()
+            return r.json()
+
+        async def _gl_kernel_get(path, params, timeout=30.0):
+            """kernel の指定 path に GET する薄い wrapper。 dict を返す。"""
+            kernel = ensure_kernel_url()
+            async with _httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.get(kernel + path, params=params)
+            r.raise_for_status()
+            return r.json()
+
+        def _format_result(d):
+            """kernel からの dict result を人間が読める文字列にフォーマット。"""
+            if not isinstance(d, dict):
+                return str(d)
+            if d.get("ok"):
+                # ok=True の場合、 主要キーを抽出
+                keys_priority = [
+                    "action", "file_path", "path", "branch", "ref",
+                    "commit_id", "total_lines", "total_matches",
+                    "web_url", "http_url_to_repo", "already_existed",
+                    "user_id", "account_id", "gitlab_host",
+                    "gitlab_login", "gitlab_user_id", "scopes",
+                    "default", "created_at", "updated_at",
+                    "was_default", "already_deleted",
+                    "promoted_default_account_id",
+                ]
+                lines = ["ok"]
+                for k in keys_priority:
+                    if k in d:
+                        v = d[k]
+                        if isinstance(v, list) and len(v) > 20:
+                            lines.append(k + ": [" + str(len(v)) + " items]")
+                        else:
+                            lines.append(k + ": " + str(v))
+                return "\n".join(lines)
+            else:
+                return "エラー: " + str(d.get("error", "unknown"))
+
+        # ==============================================================
+        # アカウント管理 tool は廃止 (2026-12-03)
+        # ------------------------------------------------------------
+        #   GitLab アカウントの登録・差し替え・削除は credentials 画面
+        #   (/core/git_credentials/*) に一本化した。 旧 4 ツール
+        #   (add/list/update/delete_gitlab_account) は提供しない。
+        # ==============================================================
+
+        # ==============================================================
+        # ファイル/リポ操作 tool (8)
+        # ==============================================================
+        @mcp.tool()
+        async def gitlab_get_file(
+            owner: str,
+            repo: str,
+            path: str,
+            ref: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab からファイル内容を取得する。
+
+            Args:
+              owner: グループ or ユーザー (例: your-org-name)
+              repo: プロジェクト名
+              path: ファイルパス (例: README.md)
+              ref: ブランチ or コミット SHA (省略時 default branch)
+              user_id: 秘書利用者 ID (省略時は環境変数 fallback)
+              gitlab_host: GitLab hostname
+                (省略時は user の default account を使用)
+            """
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/get-file",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "ref": ref or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                if not isinstance(d, dict) or not d.get("ok"):
+                    return "エラー: " + str(d.get("error") if isinstance(d, dict) else d)
+                content = d.get("content", "")
+                header_lines = [
+                    "path: " + str(d.get("file_path", path)),
+                    "ref: " + str(d.get("ref", "")),
+                    "sha: " + str(d.get("sha", "")),
+                    "size: " + str(d.get("size", "")),
+                    "last_commit_id: " + str(d.get("last_commit_id", "")),
+                    "---",
+                ]
+                return "\n".join(header_lines) + "\n" + content
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_put_file(
+            owner: str,
+            repo: str,
+            path: str,
+            content: str,
+            message: str,
+            branch: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab にファイルを作成 or 更新して push する (1 commit)。
+            既存ファイルがあれば PUT で更新、 無ければ POST で新規作成 (冪等)。
+
+            Args:
+              owner/repo/path: 必須
+              content: ファイル本文 (UTF-8)
+              message: commit message (必須、 空文字不可)
+              branch: 省略時 default branch (通常 main)
+              user_id/gitlab_host: 上記 gitlab_get_file と同じ
+            """
+            if not message:
+                return "エラー: message (commit message) は必須です"
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/put-file",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "content": content, "message": message,
+                        "branch": branch or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=120.0,
+                )
+                return _format_result(d)
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_delete_file(
+            owner: str,
+            repo: str,
+            path: str,
+            message: str,
+            branch: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab からファイルを削除して push する。
+            ファイルが存在しなければ「削除対象なし」を返す (冪等)。"""
+            if not message:
+                return "エラー: message (commit message) は必須です"
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/delete-file",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "message": message,
+                        "branch": branch or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                return _format_result(d)
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_list_directory(
+            owner: str,
+            repo: str,
+            path: str = "",
+            ref: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab のディレクトリ内容一覧を取得する。
+            path 省略時はプロジェクトルート。"""
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/list-directory",
+                    {
+                        "owner": owner, "repo": repo,
+                        "path": path or "",
+                        "ref": ref or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                if not isinstance(d, dict) or not d.get("ok"):
+                    return "エラー: " + str(d.get("error") if isinstance(d, dict) else d)
+                entries = d.get("entries", []) or []
+                lines = [
+                    "path: " + (path or "(root)"),
+                    "ref: " + str(d.get("ref", "")),
+                    "件数: " + str(len(entries)),
+                    "",
+                ]
+                for e in entries:
+                    lines.append(
+                        (e.get("type", "?") + "\t"
+                         + e.get("path", "") + "\t"
+                         + e.get("name", ""))
+                    )
+                return "\n".join(lines).rstrip()
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_apply_str_replace(
+            owner: str,
+            repo: str,
+            path: str,
+            old_str: str,
+            new_str: str,
+            message: str,
+            count: int = 1,
+            branch: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab 上のファイルを取得し、 文字列置換して直接 push する
+            (差分編集)。 動作は github_apply_str_replace と対称:
+              1. get-file でファイル全文を取得 (MCP server 内で完結)
+              2. old_str が content 内にちょうど count 回出現することを検証
+              3. content.replace(old_str, new_str, count) で置換
+              4. put-file で push (1 commit)
+
+            Args:
+              old_str: 置換対象 (ファイル中で count 回出現する必要)
+              new_str: 置換後 (空文字なら削除)
+              message: commit message (必須)
+              count: 期待される old_str の出現回数 (default 1、 安全装置)"""
+            if not message:
+                return "エラー: message (commit message) は必須です"
+            if not old_str:
+                return "エラー: old_str は必須です (空文字不可)"
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/apply-str-replace",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "old_str": old_str, "new_str": new_str,
+                        "message": message, "count": int(count),
+                        "branch": branch or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=120.0,
+                )
+                return _format_result(d)
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_grep_file(
+            owner: str,
+            repo: str,
+            path: str,
+            pattern: str,
+            context: int = 2,
+            max_matches: int = 50,
+            ignore_case: bool = False,
+            ref: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab 上のファイルに対し正規表現 grep を実行し、
+            マッチ行と前後 context 行を返す。 大きなファイルに対して 全文取得
+            せず必要な行だけ確認したいときに使う。
+
+            Args:
+              pattern: Python 正規表現 (MULTILINE flag 有効)
+              context: マッチ行の前後を含める行数 (default 2、 max 20)
+              max_matches: 最大マッチ数 (default 50、 max 200)
+              ignore_case: 大文字小文字を無視する (default False)"""
+            if not pattern:
+                return "エラー: pattern は必須です"
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/grep-file",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "pattern": pattern,
+                        "context": int(context),
+                        "max_matches": int(max_matches),
+                        "ignore_case": bool(ignore_case),
+                        "ref": ref or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                if not isinstance(d, dict) or not d.get("ok"):
+                    return "エラー: " + str(d.get("error") if isinstance(d, dict) else d)
+                blocks = d.get("blocks", []) or []
+                header = [
+                    "## grep: " + owner + "/" + repo + "/" + path,
+                    "ref: " + str(d.get("ref", "")),
+                    "pattern: " + pattern,
+                    "matches: " + str(d.get("total_matches", 0))
+                    + (" (truncated)" if d.get("truncated") else ""),
+                    "",
+                ]
+                lines = header
+                for b in blocks:
+                    ln = int(b.get("line_number", 0) or 0)
+                    lines.append("=== 行 " + str(ln) + " (マッチ) ===")
+                    for c in b.get("context", []):
+                        cln = int(c.get("line_number", 0) or 0)
+                        prefix = "> " if cln == ln else "  "
+                        lines.append(prefix + str(cln).rjust(6) + ": " + str(c.get("text", "")))
+                    lines.append("")
+                return "\n".join(lines).rstrip()
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_get_file_range(
+            owner: str,
+            repo: str,
+            path: str,
+            start_line: int,
+            end_line: int,
+            ref: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab 上のファイルから指定行範囲だけを取得する (1-indexed、
+            両端含む)。 gitlab_grep_file でマッチ位置を特定した後、 その周辺の
+            大きめのブロックを読みたいときなどに使う。"""
+            if start_line < 1 or end_line < start_line:
+                return "エラー: start_line >=1、 end_line >= start_line である必要"
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/get-file-range",
+                    {
+                        "owner": owner, "repo": repo, "path": path,
+                        "start_line": int(start_line),
+                        "end_line": int(end_line),
+                        "ref": ref or None,
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                if not isinstance(d, dict) or not d.get("ok"):
+                    return "エラー: " + str(d.get("error") if isinstance(d, dict) else d)
+                selected = d.get("lines", []) or []
+                header = [
+                    "## " + owner + "/" + repo + "/" + path,
+                    "ref: " + str(d.get("ref", "")),
+                    "total_lines: " + str(d.get("total_lines", 0)),
+                    "range: 行 " + str(d.get("start_line", start_line))
+                    + " - " + str(d.get("end_line", end_line))
+                    + " (" + str(len(selected)) + " 行)",
+                    "",
+                ]
+                lines = header
+                for s in selected:
+                    ln = int(s.get("line_number", 0) or 0)
+                    lines.append(str(ln).rjust(6) + ": " + str(s.get("text", "")))
+                return "\n".join(lines)
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        @mcp.tool()
+        async def gitlab_create_repo(
+            owner: str,
+            repo: str,
+            is_group: bool = True,
+            visibility: str = "private",
+            description: str = "",
+            default_branch: str = "main",
+            initialize_with_readme: bool = True,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab プロジェクトを新規作成する。 冪等 (既存の場合は既存 URL
+            を返す)。
+
+            Args:
+              owner: グループ or ユーザー名
+                (例: your-org-name、 llm-username)
+              repo: プロジェクト名
+              is_group: True (default) ならグループ配下、
+                False ならユーザー配下
+              visibility: private (default) / internal / public
+              description: 説明 (任意)
+              default_branch: 初期ブランチ (default main)
+              initialize_with_readme: True (default) なら README.md を初期化
+              user_id/gitlab_host: 認証用 (省略時 fallback)"""
+            try:
+                d = await _gl_kernel_post(
+                    "/core/gitlab/create-repo",
+                    {
+                        "owner": owner, "repo": repo,
+                        "is_group": bool(is_group),
+                        "visibility": visibility,
+                        "description": description,
+                        "default_branch": default_branch,
+                        "initialize_with_readme": bool(initialize_with_readme),
+                        "user_id": user_id,
+                        "gitlab_host": gitlab_host or None,
+                    },
+                    timeout=60.0,
+                )
+                return _format_result(d)
+            except _httpx.HTTPStatusError as e:
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + e.response.text[:300]
+            except Exception as e:
+                return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        # ==============================================================
+        # リポジトリ操作 tool (2026-10-21 追加、 GitHub 側と対称)
+        #
+        # ワークフロー / イシュー / プロジェクトは対象外。
+        # 利用者の指示: 「レポジトリ関連の操作ができるようになればよい」
+        # ==============================================================
+
+        def _gl_err(e):
+            if isinstance(e, _httpx.HTTPStatusError):
+                return (
+                    "エラー (HTTP "
+                    + str(e.response.status_code) + "): "
+                    + e.response.text[:300]
+                )
+            return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        def _gl_auth(user_id, gitlab_host):
+            return {
+                "user_id": user_id,
+                "gitlab_host": gitlab_host or None,
+            }
+
+        @mcp.tool()
+        async def gitlab_list_tree(
+            owner: str,
+            repo: str,
+            path: str = "",
+            ref: str = "",
+            max_entries: int = 5000,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab リポジトリの木構造を一度に取得する (再帰)。
+
+            ディレクトリを 1 階層ずつ辿る gitlab_list_directory と違い、
+            配下を全部まとめて返す。 どこに何があるか見当をつけるときに
+            使う。
+
+            Args:
+              owner: グループ or ユーザー名
+              repo: プロジェクト名
+              path: この配下だけを返す (空ならリポジトリ全体)
+              ref: ブランチ or コミット (空なら既定ブランチ)
+              max_entries: 返す件数の上限 (既定 5000、 上限 20000)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "ref": ref or None, "max_entries": int(max_entries),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/list-tree", body, timeout=120.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                lines = [
+                    "ref: " + str(d.get("ref", "")),
+                    "合計 " + str(d.get("total", 0))
+                    + " 件 (ファイル " + str(d.get("file_count", 0))
+                    + " / ディレクトリ " + str(d.get("dir_count", 0))
+                    + ")",
+                ]
+                if d.get("truncated"):
+                    lines.append("※ 上限で打ち切りました")
+                for e in d.get("entries") or []:
+                    mark = "/" if e.get("type") == "dir" else ""
+                    lines.append("  " + str(e.get("path", "")) + mark)
+                return "\n".join(lines)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_grep_tree(
+            owner: str,
+            repo: str,
+            pattern: str,
+            path: str = "",
+            ref: str = "",
+            glob: str = "",
+            exclude_glob: str = "",
+            ignore_case: bool = False,
+            context: int = 2,
+            max_matches: int = 50,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab リポジトリ全体を正規表現で横断検索する。
+
+            リポジトリの書庫を 1 回だけ取って読むので、 ファイルごとに
+            gitlab_grep_file を繰り返すより遥かに速い。 どのファイルに
+            その記述があるか分からないときに最初に使う。
+
+            Args:
+              owner: グループ or ユーザー名
+              repo: プロジェクト名
+              pattern: Python の正規表現
+              path: この配下だけを対象にする
+              ref: ブランチ or コミット (空なら既定ブランチ)
+              glob: 対象にするファイル名の形 (例 "*.py")
+              exclude_glob: 除外するファイル名の形
+              ignore_case: 大文字小文字を区別しない
+              context: 一致行の前後に付ける行数 (既定 2、 上限 20)
+              max_matches: 一致の上限 (既定 50、 上限 500)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "pattern": pattern,
+                    "path": path, "ref": ref or None,
+                    "glob": glob, "exclude_glob": exclude_glob,
+                    "ignore_case": bool(ignore_case),
+                    "context": int(context),
+                    "max_matches": int(max_matches),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/grep-tree", body, timeout=300.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                results = d.get("results") or []
+                if not results:
+                    return (
+                        "一致なし (走査 "
+                        + str(d.get("scanned_files", 0)) + " ファイル)"
+                    )
+                lines = [
+                    "一致 " + str(d.get("total_matches", 0))
+                    + " 件 / " + str(d.get("matched_files", 0))
+                    + " ファイル (走査 "
+                    + str(d.get("scanned_files", 0)) + " ファイル)",
+                ]
+                if d.get("truncated"):
+                    lines.append("※ 上限で打ち切りました")
+                for r in results:
+                    lines.append("")
+                    lines.append("=== " + str(r.get("path", "")) + " ===")
+                    for m in r.get("matches") or []:
+                        lines.append(
+                            "--- 行 " + str(m.get("line", 0)) + " ---"
+                        )
+                        lines.append(str(m.get("context", "")))
+                return "\n".join(lines)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_copy_file(
+            owner: str,
+            repo: str,
+            path: str,
+            dest_path: str,
+            dest_owner: str = "",
+            dest_repo: str = "",
+            ref: str = "",
+            branch: str = "",
+            message: str = "",
+            overwrite: bool = True,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab 上のファイルを別のパスに写す (別プロジェクトも可)。
+
+            Args:
+              owner/repo/path: コピー元
+              dest_path: コピー先のパス
+              dest_owner/dest_repo: 省略時はコピー元と同じ
+              ref: コピー元のブランチ or コミット
+              branch: コピー先のブランチ
+              message: commit message (省略時は自動生成)
+              overwrite: False ならコピー先に既存があるとき中止
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "dest_owner": dest_owner or owner,
+                    "dest_repo": dest_repo or repo,
+                    "dest_path": dest_path,
+                    "ref": ref or None, "branch": branch or None,
+                    "message": message,
+                    "overwrite": bool(overwrite),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/copy-file", body, timeout=120.0,
+                )
+                return _format_result(d)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_regex_replace(
+            owner: str,
+            repo: str,
+            path: str,
+            pattern: str,
+            replacement: str,
+            message: str = "",
+            branch: str = "",
+            count: int = 0,
+            expected_count: int = -1,
+            ignore_case: bool = False,
+            dotall: bool = False,
+            dry_run: bool = False,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """GitLab 上のファイルを正規表現で置換して push する。
+
+            同じ形の箇所をまとめて直すときに使う。 文字列そのままで
+            置換するなら gitlab_apply_str_replace の方が安全。
+
+            Args:
+              owner/repo/path: 対象
+              pattern: Python の正規表現 (既定で複数行扱い)
+              replacement: 置換後。 \\1 などの後方参照が使える
+              message: commit message (dry_run のときは不要)
+              branch: ブランチ (省略時は既定ブランチ)
+              count: 置換する件数 (0 ならすべて)
+              expected_count: 一致件数がこの数でなければ中止する安全装置
+                              (-1 なら確認しない)
+              ignore_case: 大文字小文字を区別しない
+              dotall: . が改行にも一致する
+              dry_run: True なら件数と差分だけ返して push しない
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "pattern": pattern, "replacement": replacement,
+                    "message": message, "branch": branch or None,
+                    "count": int(count),
+                    "ignore_case": bool(ignore_case),
+                    "dotall": bool(dotall),
+                    "dry_run": bool(dry_run),
+                }
+                if int(expected_count) >= 0:
+                    body["expected_count"] = int(expected_count)
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/regex-replace", body, timeout=120.0,
+                )
+                if not d.get("ok"):
+                    return (
+                        "エラー: " + str(d.get("error", "unknown"))
+                        + " (一致 " + str(d.get("matched", 0)) + " 件)"
+                    )
+                if d.get("dry_run"):
+                    return (
+                        "下見のみ (push していません)\n"
+                        + "一致 " + str(d.get("matched", 0)) + " 件 / "
+                        + "置換 " + str(d.get("replaced", 0)) + " 件\n"
+                        + str(d.get("diff", ""))[:6000]
+                    )
+                return _format_result(d)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_str_replace_dryrun(
+            owner: str,
+            repo: str,
+            path: str,
+            old_str: str,
+            new_str: str = "",
+            branch: str = "",
+            count: int = 1,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """gitlab_apply_str_replace を実際には行わず、 差分だけ見る。
+
+            大きなファイルを直す前に、 狙った箇所だけが変わるかを
+            確かめるために使う。
+
+            Args:
+              owner/repo/path: 対象
+              old_str: 置換対象の文字列
+              new_str: 置換後 (空なら削除)
+              branch: ブランチ (省略時は既定ブランチ)
+              count: 期待される出現回数 (既定 1)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "old_str": old_str, "new_str": new_str,
+                    "branch": branch or None, "count": int(count),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/str-replace-dryrun", body,
+                    timeout=120.0,
+                )
+                if not d.get("ok"):
+                    return (
+                        "エラー: " + str(d.get("error", "unknown"))
+                        + " (出現 " + str(d.get("occurrences", 0)) + " 回)"
+                    )
+                return (
+                    "下見のみ (push していません)\n"
+                    + "出現 " + str(d.get("occurrences", 0)) + " 回、 "
+                    + str(d.get("size_before", 0)) + " → "
+                    + str(d.get("size_after", 0)) + " バイト\n"
+                    + str(d.get("diff", ""))[:6000]
+                )
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_apply_str_replace_batch(
+            owner: str,
+            repo: str,
+            path: str,
+            replacements: list,
+            message: str,
+            branch: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """同じファイルへの複数の置換を 1 コミットにまとめて push する。
+
+            gitlab_apply_str_replace を何度も呼ぶとコミットが分かれて
+            履歴が汚れるうえ、 途中で失敗すると半端な状態が残る。
+            この道具は全部の置換が通ったときだけ push する。
+
+            Args:
+              owner/repo/path: 対象
+              replacements: [{"old_str": ..., "new_str": ...,
+                              "count": 1}, ...] の配列。
+                            count は期待される出現回数 (既定 1)
+              message: commit message
+              branch: ブランチ (省略時は既定ブランチ)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                if not replacements:
+                    return "エラー: replacements が空です"
+                auth = _gl_auth(user_id, gitlab_host)
+
+                got = await _gl_kernel_post(
+                    "/core/gitlab/get-file",
+                    dict({
+                        "owner": owner, "repo": repo, "path": path,
+                        "ref": branch or None,
+                    }, **auth),
+                    timeout=120.0,
+                )
+                if not got.get("ok"):
+                    return "エラー: " + str(got.get("error", "unknown"))
+
+                text = got.get("content", "")
+                applied = []
+                for i, r in enumerate(replacements):
+                    if not isinstance(r, dict):
+                        return (
+                            "エラー: replacements[" + str(i)
+                            + "] が dict ではありません"
+                        )
+                    old = r.get("old_str") or ""
+                    new = r.get("new_str") or ""
+                    try:
+                        want = int(r.get("count") or 1)
+                    except Exception:
+                        want = 1
+                    if not old:
+                        return (
+                            "エラー: replacements[" + str(i)
+                            + "] の old_str が空です"
+                        )
+                    found = text.count(old)
+                    if found != want:
+                        return (
+                            "中止しました (ファイルは変更していません)\n"
+                            + "replacements[" + str(i) + "]: 期待 "
+                            + str(want) + " 回、 実際 " + str(found)
+                            + " 回"
+                        )
+                    text = text.replace(old, new, want)
+                    applied.append(str(i) + ": " + str(want) + " 回")
+
+                put = await _gl_kernel_post(
+                    "/core/gitlab/put-file",
+                    dict({
+                        "owner": owner, "repo": repo, "path": path,
+                        "content": text, "message": message,
+                        "branch": branch or None,
+                    }, **auth),
+                    timeout=120.0,
+                )
+                if not put.get("ok"):
+                    return "エラー: " + str(put.get("error", "unknown"))
+                return (
+                    "ok\n"
+                    + str(len(applied)) + " 件の置換を 1 コミットで反映\n"
+                    + "\n".join("  " + a for a in applied) + "\n"
+                    + "commit_id: " + str(put.get("commit_id", ""))
+                )
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_move_block(
+            owner: str,
+            repo: str,
+            path: str,
+            start_line: int,
+            end_line: int,
+            before_line: int,
+            message: str,
+            branch: str = "",
+            dry_run: bool = False,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """ファイル内の行の塊を別の位置へ動かす。
+
+            切り取りと貼り付けを 1 コミットで行う。 行番号はすべて
+            1 始まりで、 start_line と end_line は両端を含む。
+            before_line は「動かす前の」行番号で指定する
+            (その行の直前に挿入される)。
+
+            Args:
+              owner/repo/path: 対象
+              start_line/end_line: 動かす範囲
+              before_line: 挿入先。 ファイル末尾に置くなら総行数 + 1
+              message: commit message
+              branch: ブランチ (省略時は既定ブランチ)
+              dry_run: True なら動かした結果の要点だけ返して push しない
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                auth = _gl_auth(user_id, gitlab_host)
+                got = await _gl_kernel_post(
+                    "/core/gitlab/get-file",
+                    dict({
+                        "owner": owner, "repo": repo, "path": path,
+                        "ref": branch or None,
+                    }, **auth),
+                    timeout=120.0,
+                )
+                if not got.get("ok"):
+                    return "エラー: " + str(got.get("error", "unknown"))
+
+                lines = got.get("content", "").split("\n")
+                total = len(lines)
+                s = int(start_line)
+                e = int(end_line)
+                b = int(before_line)
+                if not (1 <= s <= e <= total):
+                    return (
+                        "エラー: 行範囲が不正です (総行数 "
+                        + str(total) + ")"
+                    )
+                if not (1 <= b <= total + 1):
+                    return (
+                        "エラー: before_line が不正です (1 〜 "
+                        + str(total + 1) + ")"
+                    )
+                if s <= b <= e + 1:
+                    return "エラー: 挿入先が動かす範囲の中にあります"
+
+                block = lines[s - 1:e]
+                rest = lines[:s - 1] + lines[e:]
+                # 切り取りで前にずれた分を補正
+                insert_at = b - 1
+                if b > e:
+                    insert_at = b - 1 - (e - s + 1)
+                new_lines = rest[:insert_at] + block + rest[insert_at:]
+                text = "\n".join(new_lines)
+
+                if dry_run:
+                    return (
+                        "下見のみ (push していません)\n"
+                        + str(len(block)) + " 行を "
+                        + str(s) + "-" + str(e) + " から "
+                        + str(insert_at + 1) + " 行目の直前へ\n"
+                        + "総行数: " + str(total) + " → "
+                        + str(len(new_lines))
+                    )
+
+                put = await _gl_kernel_post(
+                    "/core/gitlab/put-file",
+                    dict({
+                        "owner": owner, "repo": repo, "path": path,
+                        "content": text, "message": message,
+                        "branch": branch or None,
+                    }, **auth),
+                    timeout=120.0,
+                )
+                if not put.get("ok"):
+                    return "エラー: " + str(put.get("error", "unknown"))
+                return (
+                    "ok\n"
+                    + str(len(block)) + " 行を移動しました\n"
+                    + "総行数: " + str(total) + " → "
+                    + str(len(new_lines)) + "\n"
+                    + "commit_id: " + str(put.get("commit_id", ""))
+                )
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_get_outline(
+            owner: str,
+            repo: str,
+            path: str,
+            branch: str = "",
+            treat_as: str = "auto",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """ファイルの目次 (シンボル名と行範囲) を返す。
+
+            大きなファイルを全文取らずに構造を把握するための道具。
+            Python なら top-level の def / class とクラス内のメソッド、
+            YAML なら top-level キー (K8s マニフェストなら kind と名前)。
+            ConfigMap のように YAML の中に Python が埋まっている場合は
+            自動で見分けて Python として扱う。
+
+            Args:
+              owner/repo/path: 対象
+              branch: ブランチ (省略時は既定ブランチ)
+              treat_as: "auto" (既定) / "python" / "yaml" /
+                        "python_in_yaml"
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "branch": branch or None, "treat_as": treat_as,
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/get-outline", body, timeout=120.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                lines = [
+                    "種別: " + str(d.get("language", ""))
+                    + "  総行数: " + str(d.get("total_lines", 0)),
+                ]
+                for s in d.get("symbols") or []:
+                    lines.append(
+                        "  " + str(s.get("start_line", 0)) + "-"
+                        + str(s.get("end_line", 0)) + "  "
+                        + str(s.get("kind", "")) + " "
+                        + str(s.get("name", ""))
+                    )
+                    for c in s.get("children") or []:
+                        lines.append(
+                            "      " + str(c.get("start_line", 0)) + "-"
+                            + str(c.get("end_line", 0)) + "  "
+                            + str(c.get("kind", "")) + " "
+                            + str(c.get("name", ""))
+                        )
+                return "\n".join(lines)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_get_symbol(
+            owner: str,
+            repo: str,
+            path: str,
+            symbol: str,
+            branch: str = "",
+            treat_as: str = "auto",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """名前を指定して、 その関数やクラスの本文だけを取り出す。
+
+            gitlab_get_outline で見当をつけたあと、 直したい部分だけを
+            読むために使う。
+
+            Args:
+              owner/repo/path: 対象
+              symbol: 名前。 "ClassName.method" の形でも指定できる
+              branch: ブランチ (省略時は既定ブランチ)
+              treat_as: "auto" (既定) / "python" / "yaml" /
+                        "python_in_yaml"
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "symbol": symbol, "branch": branch or None,
+                    "treat_as": treat_as,
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/get-symbol", body, timeout=120.0,
+                )
+                if not d.get("ok"):
+                    msg = "エラー: " + str(d.get("error", "unknown"))
+                    avail = d.get("available") or []
+                    if avail:
+                        msg += "\n見つかる名前: " + ", ".join(
+                            str(a) for a in avail[:50]
+                        )
+                    return msg
+                return (
+                    str(d.get("kind", "")) + " " + str(d.get("symbol", ""))
+                    + "  行 " + str(d.get("start_line", 0)) + "-"
+                    + str(d.get("end_line", 0))
+                    + " / " + str(d.get("total_lines", 0)) + "\n\n"
+                    + str(d.get("content", ""))
+                )
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_checkpoint_create(
+            owner: str,
+            repo: str,
+            tag: str = "",
+            ref: str = "",
+            message: str = "",
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """いまの状態にタグを打って戻れるようにする (チェックポイント)。
+
+            大きな書き換えに入る前に打っておき、 失敗したら
+            gitlab_checkpoint_restore で書き戻す。
+
+            Args:
+              owner/repo: 対象
+              tag: タグ名。 省略すると ckpt-YYYYMMDD-HHMMSS を自動で付ける。
+                   / と空白は使えない (Cloudflare 経路の制約)
+              ref: 対象のブランチ or コミット (省略時は既定ブランチ)
+              message: 注釈 (省略可)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                from datetime import datetime as _dt, timezone as _tz
+                name = (tag or "").strip()
+                if not name:
+                    name = "ckpt-" + _dt.now(_tz.utc).strftime(
+                        "%Y%m%d-%H%M%S"
+                    )
+                body = {
+                    "owner": owner, "repo": repo, "tag": name,
+                    "ref": ref or None, "message": message,
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/create-tag", body, timeout=60.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                return (
+                    "ok\nタグ: " + str(d.get("tag", name))
+                    + "\nref: " + str(d.get("ref", ""))
+                    + "\ncommit: " + str(d.get("commit_sha", ""))
+                )
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_checkpoint_list(
+            owner: str,
+            repo: str,
+            search: str = "",
+            limit: int = 50,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """打ってあるタグ (チェックポイント) を新しい順に一覧する。
+
+            Args:
+              owner/repo: 対象
+              search: 名前の部分一致で絞る (例 "ckpt-")
+              limit: 返す件数 (既定 50、 上限 200)
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo,
+                    "search": search, "limit": int(limit),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/list-tags", body, timeout=60.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                tags = d.get("tags") or []
+                if not tags:
+                    return "タグはありません。"
+                lines = [str(len(tags)) + " 件:"]
+                for t in tags:
+                    lines.append(
+                        "  " + str(t.get("tag", ""))
+                        + "  " + str(t.get("commit_sha", ""))[:12]
+                        + "  " + str(t.get("created_at", ""))
+                        + "  " + str(t.get("title", ""))[:60]
+                    )
+                return "\n".join(lines)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_checkpoint_delete(
+            owner: str,
+            repo: str,
+            tag: str,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """タグ (チェックポイント) を消す。
+
+            Args:
+              owner/repo: 対象
+              tag: 消すタグ名
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {"owner": owner, "repo": repo, "tag": tag}
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/delete-tag", body, timeout=60.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                if not d.get("deleted"):
+                    return "そのタグはありません: " + str(tag)
+                return "ok\n消しました: " + str(tag)
+            except Exception as e:
+                return _gl_err(e)
+
+        @mcp.tool()
+        async def gitlab_checkpoint_restore(
+            owner: str,
+            repo: str,
+            path: str,
+            from_ref: str,
+            branch: str = "",
+            message: str = "",
+            dry_run: bool = False,
+            user_id: str = "",
+            gitlab_host: str = "",
+        ) -> str:
+            """過去のタグやコミットの内容でファイルを書き戻す。
+
+            from_ref にはタグ名でもコミット SHA でも渡せる。 安全のため
+            対象はファイル 1 本に限る。 リポジトリ全体を巻き戻すなら
+            git_mirror_repo か git_path_sync を使う。
+
+            Args:
+              owner/repo/path: 対象のファイル
+              from_ref: 書き戻し元のタグ名 or コミット SHA
+              branch: 書き戻し先のブランチ (省略時は既定ブランチ)
+              message: commit message (省略時は自動生成)
+              dry_run: True なら差分だけ返して push しない
+              user_id/gitlab_host: 認証用 (省略可)
+            """
+            try:
+                body = {
+                    "owner": owner, "repo": repo, "path": path,
+                    "from_ref": from_ref, "branch": branch or None,
+                    "message": message, "dry_run": bool(dry_run),
+                }
+                body.update(_gl_auth(user_id, gitlab_host))
+                d = await _gl_kernel_post(
+                    "/core/gitlab/restore-from-ref", body, timeout=120.0,
+                )
+                if not d.get("ok"):
+                    return "エラー: " + str(d.get("error", "unknown"))
+                if not d.get("changed"):
+                    return "いまの内容と同じでした (変更なし)"
+                if d.get("dry_run"):
+                    return (
+                        "下見のみ (push していません)\n"
+                        + str(d.get("size_before", 0)) + " → "
+                        + str(d.get("size_after", 0)) + " バイト\n"
+                        + str(d.get("diff", ""))[:6000]
+                    )
+                return _format_result(d)
+            except Exception as e:
+                return _gl_err(e)

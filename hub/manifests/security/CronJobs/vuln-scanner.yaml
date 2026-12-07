@@ -1,0 +1,86 @@
+---
+#  コンテナイメージの脆弱性検査の定期実行。
+#
+#  これまで Jobs/vuln-scanner.yaml を手で発火させるだけで、定期実行の
+#  仕組みが無かった。実測では vuln_scans の最新が 2026-10-14 で、
+#  それ以降は一度も走っていない。
+#
+#  中身 (イメージ・環境変数・ServiceAccount・スクリプトの ConfigMap) は
+#  Jobs/vuln-scanner.yaml と同じ。手で 1 回だけ走らせたいときのために
+#  Job 側も残してある。
+#
+#  時刻は日本時間で書く (timeZone: Asia/Tokyo)。 毎日 05:00。
+#    - opensearch / etcd / memgraph / minio の各バックアップ
+#      (03:00〜04:30 日本時間) より後
+#  前回の所要は 57 分。
+#  画面の 「予定を変える」 は下の schedule 行のダブルクォートの中だけを
+#  書き換える。 形 (schedule: "...") を変えないこと。
+#
+#  concurrencyPolicy: Forbid は、前回が長引いているときに重ねて
+#  走らせないため。スキャンは OpenSearch と MinIO に書くので、
+#  同時に 2 本走らせる意味がない。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vuln-scanner
+  namespace: security
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Asia/Tokyo
+  concurrencyPolicy: Forbid
+  #  クラスターが止まっていて発火を逃したとき、どれだけ遅れてまで
+  #  走らせてよいかの猶予。1 時間を過ぎたら次回に回す。
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      #  走行の記録は OpenSearch に残るので、Job 自体は 7 日で片付ける。
+      ttlSecondsAfterFinished: 604800
+      #  2 時間で打ち切る。前回 57 分なので、倍以上かかっていれば
+      #  どこかで詰まっている。
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app: vuln-scanner
+        spec:
+          serviceAccountName: vuln-scanner
+          restartPolicy: Never
+          containers:
+            - name: scanner
+              image: registry.example.com/openspoke-vuln-scanner:0.1.0
+              command: ["python3", "/scripts/scan.py"]
+              env:
+                - name: CLUSTER_NAME
+                  value: "rag"
+                - name: OPENSEARCH_URL
+                  value: "http://opensearch.opensearch.svc.cluster.local:9200"
+                - name: MINIO_ENDPOINT
+                  value: "minio.milvus.svc.cluster.local:9000"
+                - name: MINIO_ACCESS_KEY
+                  value: "minioadmin"
+                - name: MINIO_SECRET_KEY
+                  value: "minioadminpassword"
+                - name: MINIO_BUCKET
+                  value: "security-scans"
+                - name: TRIVY_VERSION
+                  value: "v0.72.0"
+                - name: TRIVY_IMAGE_DIGEST
+                  value: "sha256:75ebe8fe37097593f2f4e41a2096c3e9e3bdd2aa45c661f602d7ea6c5b27ed22"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: scripts
+              configMap:
+                name: vuln-scanner-script
+                defaultMode: 0755

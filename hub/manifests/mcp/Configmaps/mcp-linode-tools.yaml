@@ -1,0 +1,1244 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-linode-tools
+  namespace: mcp
+data:
+  linode_tools.py: |
+    """
+    Linode 関連 MCP ツール (分離モジュール、 Cloudflare と対称)。
+
+    mcp_server.py から register_linode_tools(mcp, ensure_kernel_url) を
+    呼ぶことでツールが登録される。 mcp インスタンスと kernel URL 取得関数を
+    引数で受け取り、 mcp_server.py 側のグローバルに依存しない。
+
+    kernel 側の /core/linode/* エンドポイント (linode_ops.py) を薄く wrap
+    する。 Linode API Token は kernel 側の
+    linode_account.resolve_linode_token が保管庫 (git_credentials index の
+    doc_id=`org:linode:<account_id>`) から解決する。
+
+    httpx クライアントはモジュールグローバルにせず毎回 async with で
+    生成する (cloudflare_tools.py と同規約)。
+
+    typing.Dict / List / Optional は使わない。 builtin dict / list / "X | None"
+    を使う。
+    """
+
+    import httpx as _httpx
+
+
+    def register_linode_tools(mcp, ensure_kernel_url):
+        """Linode 系ツールを mcp に登録する (48 tool)。"""
+
+        # ==============================================================
+        # 内部ヘルパ
+        # ==============================================================
+        async def _lin_post(path, body, timeout=60.0):
+            """kernel の /core/linode{path} に POST する薄い wrapper。"""
+            kernel = ensure_kernel_url()
+            async with _httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(
+                    kernel + "/core/linode" + path, json=body or {}
+                )
+            r.raise_for_status()
+            return r.json()
+
+        def _err(e):
+            if isinstance(e, _httpx.HTTPStatusError):
+                try:
+                    body = e.response.json()
+                    detail = (
+                        body.get("detail") or body.get("error") or str(body)
+                    )
+                except Exception:
+                    detail = e.response.text[:400]
+                return (
+                    "エラー (HTTP " + str(e.response.status_code) + "): "
+                    + str(detail)
+                )
+            return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        def _fmt_items(label, items, show_keys, page_info=None):
+            if not items:
+                return label + ": 0 件"
+            lines = [label + ": " + str(len(items)) + " 件"]
+            if page_info:
+                lines.append(
+                    "page " + str(page_info.get("page")) + "/" +
+                    str(page_info.get("pages")) +
+                    " (results=" + str(page_info.get("results")) + ")"
+                )
+            lines.append("")
+            for i, it in enumerate(items):
+                lines.append("[" + str(i + 1) + "]")
+                for k in show_keys:
+                    if k in it:
+                        v = it[k]
+                        if isinstance(v, (dict, list)):
+                            v = str(v)[:240]
+                        lines.append("  " + k + ": " + str(v))
+                lines.append("")
+            return "\n".join(lines).rstrip()
+
+        def _page_info(d):
+            return {
+                "page": d.get("page"),
+                "pages": d.get("pages"),
+                "results": d.get("results"),
+            }
+
+        # ==============================================================
+        # Instances
+        # ==============================================================
+        @mcp.tool()
+        async def linode_instances_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """Linode インスタンス (仮想計算機) 一覧。
+
+            Args:
+              page: 1 始まり
+              page_size: 25-500
+              account_id: 保管庫のアカウント識別名 (省略時は既定)
+            """
+            try:
+                d = await _lin_post("/instances/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "instances", d.get("data", []),
+                    ["id", "label", "status", "region", "type", "ipv4",
+                     "ipv6", "tags", "created", "updated"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_get(
+            linode_id: int,
+            account_id: str = "",
+        ) -> str:
+            """Linode インスタンスの詳細。"""
+            try:
+                d = await _lin_post("/instances/get", {
+                    "linode_id": linode_id, "account_id": account_id,
+                })
+                return str(d.get("instance", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_create(
+            region: str,
+            type: str,
+            image: str = "",
+            label: str = "",
+            root_pass: str = "",
+            authorized_keys: str = "",
+            authorized_users: str = "",
+            tags: str = "",
+            backups_enabled: bool = False,
+            private_ip: bool = False,
+            swap_size: int = 0,
+            booted: bool = True,
+            firewall_id: int = 0,
+            stackscript_id: int = 0,
+            stackscript_data: str = "",
+            disk_encryption: str = "",
+            account_id: str = "",
+        ) -> str:
+            """Linode インスタンス作成。
+
+            Args:
+              region: 必須 (例 "ap-northeast")
+              type: 必須 (例 "g6-nanode-1")
+              image: image か stackscript_id のどちらか必須
+                     (例 "linode/ubuntu24.04")
+              label: 省略可
+              root_pass: 省略可 (省略時 Linode 生成)
+              authorized_keys: 公開鍵本文のカンマ区切り (省略可)
+              authorized_users: Linode 利用者名のカンマ区切り (省略可)
+              tags: タグのカンマ区切り (省略可)
+              backups_enabled: 標準バックアップを有効化 (default False)
+              private_ip: Linode 間プライベート IP を付与 (default False)
+              swap_size: swap サイズ MB (省略可)
+              booted: 作成後に起動 (default True)
+              firewall_id: 紐づけるファイアウォール ID (0=なし)
+              stackscript_id: StackScript から作る場合の ID
+              stackscript_data: JSON 文字列 (省略可)
+              disk_encryption: "enabled"/"disabled" (省略可)
+              account_id: 省略可
+            """
+            import json
+            try:
+                body = {
+                    "region": region, "type": type, "booted": booted,
+                    "private_ip": private_ip,
+                    "backups_enabled": backups_enabled,
+                    "account_id": account_id,
+                }
+                if image:
+                    body["image"] = image
+                if label:
+                    body["label"] = label
+                if root_pass:
+                    body["root_pass"] = root_pass
+                if authorized_keys:
+                    body["authorized_keys"] = [
+                        s.strip() for s in authorized_keys.split(",") if s.strip()
+                    ]
+                if authorized_users:
+                    body["authorized_users"] = [
+                        s.strip() for s in authorized_users.split(",") if s.strip()
+                    ]
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                if swap_size:
+                    body["swap_size"] = swap_size
+                if firewall_id:
+                    body["firewall_id"] = firewall_id
+                if stackscript_id:
+                    body["stackscript_id"] = stackscript_id
+                if stackscript_data:
+                    body["stackscript_data"] = json.loads(stackscript_data)
+                if disk_encryption:
+                    body["disk_encryption"] = disk_encryption
+                d = await _lin_post("/instances/create", body, timeout=90.0)
+                i = d.get("instance", {})
+                return (
+                    "作成成功\nid: " + str(i.get("id", "")) +
+                    "\nlabel: " + str(i.get("label", "")) +
+                    "\nregion: " + str(i.get("region", "")) +
+                    "\ntype: " + str(i.get("type", "")) +
+                    "\nipv4: " + str(i.get("ipv4", [])) +
+                    "\nstatus: " + str(i.get("status", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_delete(
+            linode_id: int,
+            account_id: str = "",
+        ) -> str:
+            """Linode インスタンス削除 (冪等)。 戻せない。"""
+            try:
+                d = await _lin_post("/instances/delete", {
+                    "linode_id": linode_id, "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_boot(
+            linode_id: int,
+            config_id: int = 0,
+            account_id: str = "",
+        ) -> str:
+            """インスタンス起動。 config_id を省略すると既定 config で起動。"""
+            try:
+                body = {"linode_id": linode_id, "account_id": account_id}
+                if config_id:
+                    body["config_id"] = config_id
+                d = await _lin_post("/instances/boot", body)
+                return "起動要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_shutdown(
+            linode_id: int,
+            account_id: str = "",
+        ) -> str:
+            """インスタンス停止。"""
+            try:
+                d = await _lin_post("/instances/shutdown", {
+                    "linode_id": linode_id, "account_id": account_id,
+                })
+                return "停止要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_reboot(
+            linode_id: int,
+            config_id: int = 0,
+            account_id: str = "",
+        ) -> str:
+            """インスタンス再起動。"""
+            try:
+                body = {"linode_id": linode_id, "account_id": account_id}
+                if config_id:
+                    body["config_id"] = config_id
+                d = await _lin_post("/instances/reboot", body)
+                return "再起動要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_rebuild(
+            linode_id: int,
+            image: str,
+            root_pass: str = "",
+            authorized_keys: str = "",
+            authorized_users: str = "",
+            booted: bool = True,
+            disk_encryption: str = "",
+            account_id: str = "",
+        ) -> str:
+            """インスタンス再構築 (ID は保持、 ディスクは消える)。 戻せない。"""
+            try:
+                body = {
+                    "linode_id": linode_id, "image": image,
+                    "booted": booted, "account_id": account_id,
+                }
+                if root_pass:
+                    body["root_pass"] = root_pass
+                if authorized_keys:
+                    body["authorized_keys"] = [
+                        s.strip() for s in authorized_keys.split(",") if s.strip()
+                    ]
+                if authorized_users:
+                    body["authorized_users"] = [
+                        s.strip() for s in authorized_users.split(",") if s.strip()
+                    ]
+                if disk_encryption:
+                    body["disk_encryption"] = disk_encryption
+                d = await _lin_post(
+                    "/instances/rebuild", body, timeout=90.0
+                )
+                i = d.get("instance", {})
+                return "再構築要求を出した id=" + str(i.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_stats(
+            linode_id: int,
+            year: int = 0,
+            month: int = 0,
+            account_id: str = "",
+        ) -> str:
+            """インスタンスの実測値 (直近 24 時間、 または指定の年月)。"""
+            try:
+                body = {"linode_id": linode_id, "account_id": account_id}
+                if year and month:
+                    body["year"] = year
+                    body["month"] = month
+                d = await _lin_post("/instances/stats", body)
+                return str(d.get("stats", {}))[:4000]
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_configs_list(
+            linode_id: int,
+            account_id: str = "",
+        ) -> str:
+            """インスタンスの設定プロファイル一覧 (config_id を調べる補助)。"""
+            try:
+                d = await _lin_post("/instances/configs/list", {
+                    "linode_id": linode_id, "account_id": account_id,
+                })
+                return _fmt_items(
+                    "configs", d.get("data", []),
+                    ["id", "label", "kernel", "root_device",
+                     "virt_mode", "run_level"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_instances_disks_list(
+            linode_id: int,
+            account_id: str = "",
+        ) -> str:
+            """インスタンスのディスク一覧。"""
+            try:
+                d = await _lin_post("/instances/disks/list", {
+                    "linode_id": linode_id, "account_id": account_id,
+                })
+                return _fmt_items(
+                    "disks", d.get("data", []),
+                    ["id", "label", "status", "size", "filesystem",
+                     "disk_encryption", "created"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # LKE (Kubernetes)
+        # ==============================================================
+        @mcp.tool()
+        async def linode_lke_clusters_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター一覧。"""
+            try:
+                d = await _lin_post("/lke/clusters/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "clusters", d.get("data", []),
+                    ["id", "label", "region", "k8s_version", "status",
+                     "control_plane", "tags", "created", "updated"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_clusters_get(
+            cluster_id: int,
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター詳細。"""
+            try:
+                d = await _lin_post("/lke/clusters/get", {
+                    "cluster_id": cluster_id, "account_id": account_id,
+                })
+                return str(d.get("cluster", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_clusters_create(
+            label: str,
+            region: str,
+            k8s_version: str,
+            node_pools: str,
+            high_availability: bool = False,
+            tags: str = "",
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター作成。
+
+            Args:
+              label: 必須
+              region: 必須 (例 "ap-northeast")
+              k8s_version: 必須 (例 "1.31")
+              node_pools: JSON 文字列。 例
+                '[{"type":"g6-standard-2","count":3,"autoscaler":{
+                    "enabled":true,"min":3,"max":5}}]'
+              high_availability: control plane を HA にする (別料金)
+              tags: カンマ区切り
+              account_id: 省略可
+            """
+            import json
+            try:
+                pools = json.loads(node_pools)
+                body = {
+                    "label": label, "region": region,
+                    "k8s_version": k8s_version, "node_pools": pools,
+                    "account_id": account_id,
+                }
+                if high_availability:
+                    body["control_plane"] = {"high_availability": True}
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                d = await _lin_post(
+                    "/lke/clusters/create", body, timeout=90.0
+                )
+                c = d.get("cluster", {})
+                return (
+                    "作成成功\nid: " + str(c.get("id", "")) +
+                    "\nlabel: " + str(c.get("label", "")) +
+                    "\nregion: " + str(c.get("region", "")) +
+                    "\nk8s_version: " + str(c.get("k8s_version", "")) +
+                    "\nstatus: " + str(c.get("status", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_clusters_update(
+            cluster_id: int,
+            label: str = "",
+            k8s_version: str = "",
+            tags: str = "",
+            high_availability: str = "",
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター更新。 k8s_version を変えると順次アップグレード。
+
+            Args:
+              cluster_id: 必須
+              label, k8s_version, tags: 変更したいもののみ
+              high_availability: "true"/"false"/"" (空は変更しない)
+              account_id: 省略可
+            """
+            try:
+                body = {"cluster_id": cluster_id, "account_id": account_id}
+                if label:
+                    body["label"] = label
+                if k8s_version:
+                    body["k8s_version"] = k8s_version
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                if high_availability == "true":
+                    body["control_plane"] = {"high_availability": True}
+                elif high_availability == "false":
+                    body["control_plane"] = {"high_availability": False}
+                d = await _lin_post("/lke/clusters/update", body)
+                c = d.get("cluster", {})
+                return "更新成功 id=" + str(c.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_clusters_delete(
+            cluster_id: int,
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター削除 (冪等)。 全ノードごと消える。 戻せない。"""
+            try:
+                d = await _lin_post("/lke/clusters/delete", {
+                    "cluster_id": cluster_id, "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_kubeconfig(
+            cluster_id: int,
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスターの kubeconfig を base64 で取得する。"""
+            try:
+                d = await _lin_post("/lke/clusters/kubeconfig", {
+                    "cluster_id": cluster_id, "account_id": account_id,
+                })
+                b64 = d.get("kubeconfig_b64", "")
+                return "kubeconfig_b64 (" + str(len(b64)) + " chars):\n" + b64
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_clusters_recycle(
+            cluster_id: int,
+            account_id: str = "",
+        ) -> str:
+            """LKE クラスター内の全ノードを順次入れ替え。"""
+            try:
+                d = await _lin_post("/lke/clusters/recycle", {
+                    "cluster_id": cluster_id, "account_id": account_id,
+                })
+                return "入れ替え要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_versions(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """LKE 対応 Kubernetes バージョン一覧。"""
+            try:
+                d = await _lin_post("/lke/clusters/versions", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "versions", d.get("data", []),
+                    ["id"], _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_list(
+            cluster_id: int,
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """ノードプール一覧。"""
+            try:
+                d = await _lin_post("/lke/pools/list", {
+                    "cluster_id": cluster_id, "page": page,
+                    "page_size": page_size, "account_id": account_id,
+                })
+                return _fmt_items(
+                    "pools", d.get("data", []),
+                    ["id", "type", "count", "autoscaler", "tags",
+                     "labels", "taints", "disk_encryption"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_get(
+            cluster_id: int,
+            pool_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ノードプール詳細 (ノード一覧を含む)。"""
+            try:
+                d = await _lin_post("/lke/pools/get", {
+                    "cluster_id": cluster_id, "pool_id": pool_id,
+                    "account_id": account_id,
+                })
+                return str(d.get("pool", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_create(
+            cluster_id: int,
+            type: str,
+            count: int,
+            autoscaler_min: int = 0,
+            autoscaler_max: int = 0,
+            tags: str = "",
+            disk_encryption: str = "",
+            account_id: str = "",
+        ) -> str:
+            """ノードプール追加。
+
+            Args:
+              cluster_id, type, count: 必須
+              autoscaler_min / max: 両方 > 0 のとき自動増減を有効化
+              tags: カンマ区切り
+              disk_encryption: "enabled"/"disabled"
+            """
+            try:
+                body = {
+                    "cluster_id": cluster_id, "type": type, "count": count,
+                    "account_id": account_id,
+                }
+                if autoscaler_min > 0 and autoscaler_max > 0:
+                    body["autoscaler"] = {
+                        "enabled": True,
+                        "min": autoscaler_min, "max": autoscaler_max,
+                    }
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                if disk_encryption:
+                    body["disk_encryption"] = disk_encryption
+                d = await _lin_post(
+                    "/lke/pools/create", body, timeout=90.0
+                )
+                p = d.get("pool", {})
+                return (
+                    "作成成功\nid: " + str(p.get("id", "")) +
+                    "\ntype: " + str(p.get("type", "")) +
+                    "\ncount: " + str(p.get("count", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_update(
+            cluster_id: int,
+            pool_id: int,
+            count: int = 0,
+            autoscaler_min: int = 0,
+            autoscaler_max: int = 0,
+            tags: str = "",
+            account_id: str = "",
+        ) -> str:
+            """ノードプール更新 (ノード数やタグやオートスケーラ)。
+            変更しない項目は 0 / 空で渡す。"""
+            try:
+                body = {
+                    "cluster_id": cluster_id, "pool_id": pool_id,
+                    "account_id": account_id,
+                }
+                if count > 0:
+                    body["count"] = count
+                if autoscaler_min > 0 and autoscaler_max > 0:
+                    body["autoscaler"] = {
+                        "enabled": True,
+                        "min": autoscaler_min, "max": autoscaler_max,
+                    }
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                d = await _lin_post("/lke/pools/update", body)
+                p = d.get("pool", {})
+                return "更新成功 id=" + str(p.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_delete(
+            cluster_id: int,
+            pool_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ノードプール削除 (冪等)。 戻せない。"""
+            try:
+                d = await _lin_post("/lke/pools/delete", {
+                    "cluster_id": cluster_id, "pool_id": pool_id,
+                    "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_pools_recycle(
+            cluster_id: int,
+            pool_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ノードプールの全ノードを順次入れ替える。"""
+            try:
+                d = await _lin_post("/lke/pools/recycle", {
+                    "cluster_id": cluster_id, "pool_id": pool_id,
+                    "account_id": account_id,
+                })
+                return "入れ替え要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_nodes_delete(
+            cluster_id: int,
+            node_id: str,
+            account_id: str = "",
+        ) -> str:
+            """ノード 1 台を削除 (冪等)。"""
+            try:
+                d = await _lin_post("/lke/nodes/delete", {
+                    "cluster_id": cluster_id, "node_id": node_id,
+                    "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_lke_nodes_recycle(
+            cluster_id: int,
+            node_id: str,
+            account_id: str = "",
+        ) -> str:
+            """ノード 1 台を入れ替える。"""
+            try:
+                d = await _lin_post("/lke/nodes/recycle", {
+                    "cluster_id": cluster_id, "node_id": node_id,
+                    "account_id": account_id,
+                })
+                return "入れ替え要求を出した id=" + str(d.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Firewalls
+        # ==============================================================
+        @mcp.tool()
+        async def linode_firewalls_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォール一覧。"""
+            try:
+                d = await _lin_post("/firewalls/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "firewalls", d.get("data", []),
+                    ["id", "label", "status", "tags", "created", "updated"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_get(
+            firewall_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォール詳細 (規則は含まない。 /firewalls/rules/get 参照)。"""
+            try:
+                d = await _lin_post("/firewalls/get", {
+                    "firewall_id": firewall_id, "account_id": account_id,
+                })
+                return str(d.get("firewall", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_create(
+            label: str,
+            rules_json: str,
+            tags: str = "",
+            status: str = "",
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォール作成。
+
+            Args:
+              label: 必須
+              rules_json: 必須。 JSON 文字列。 例
+                '{"inbound_policy":"DROP","outbound_policy":"ACCEPT",
+                   "inbound":[{"action":"ACCEPT","protocol":"TCP",
+                               "ports":"22,80,443",
+                               "addresses":{"ipv4":["0.0.0.0/0"]},
+                               "label":"web"}],
+                   "outbound":[]}'
+              tags: カンマ区切り (省略可)
+              status: "enabled"/"disabled" (省略時 enabled)
+              account_id: 省略可
+            """
+            import json
+            try:
+                rules = json.loads(rules_json)
+                body = {
+                    "label": label, "rules": rules,
+                    "account_id": account_id,
+                }
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                if status:
+                    body["status"] = status
+                d = await _lin_post(
+                    "/firewalls/create", body, timeout=60.0
+                )
+                f = d.get("firewall", {})
+                return (
+                    "作成成功\nid: " + str(f.get("id", "")) +
+                    "\nlabel: " + str(f.get("label", "")) +
+                    "\nstatus: " + str(f.get("status", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_update(
+            firewall_id: int,
+            label: str = "",
+            tags: str = "",
+            status: str = "",
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォール更新 (label / tags / status)。
+            規則は linode_firewalls_rules_update で差し替える。"""
+            try:
+                body = {
+                    "firewall_id": firewall_id,
+                    "account_id": account_id,
+                }
+                if label:
+                    body["label"] = label
+                if tags:
+                    body["tags"] = [
+                        s.strip() for s in tags.split(",") if s.strip()
+                    ]
+                if status:
+                    body["status"] = status
+                d = await _lin_post("/firewalls/update", body)
+                f = d.get("firewall", {})
+                return "更新成功 id=" + str(f.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_delete(
+            firewall_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォール削除 (冪等)。"""
+            try:
+                d = await _lin_post("/firewalls/delete", {
+                    "firewall_id": firewall_id,
+                    "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_rules_get(
+            firewall_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォールの規則一覧 (inbound / outbound)。"""
+            try:
+                d = await _lin_post("/firewalls/rules/get", {
+                    "firewall_id": firewall_id,
+                    "account_id": account_id,
+                })
+                return str(d.get("rules", {}))[:4000]
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_rules_update(
+            firewall_id: int,
+            inbound_policy: str,
+            outbound_policy: str,
+            inbound_json: str = "[]",
+            outbound_json: str = "[]",
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォールの規則をまるごと差し替え。 既存は消える。
+
+            Args:
+              firewall_id: 必須
+              inbound_policy: "ACCEPT" or "DROP" (必須)
+              outbound_policy: "ACCEPT" or "DROP" (必須)
+              inbound_json: 入り規則の JSON 配列
+                例 '[{"action":"ACCEPT","protocol":"TCP","ports":"22",
+                       "addresses":{"ipv4":["0.0.0.0/0"]},"label":"ssh"}]'
+              outbound_json: 出規則の JSON 配列 (既定 "[]")
+              account_id: 省略可
+            """
+            import json
+            try:
+                body = {
+                    "firewall_id": firewall_id,
+                    "inbound_policy": inbound_policy,
+                    "outbound_policy": outbound_policy,
+                    "inbound": json.loads(inbound_json),
+                    "outbound": json.loads(outbound_json),
+                    "account_id": account_id,
+                }
+                d = await _lin_post("/firewalls/rules/update", body)
+                return "更新成功 (" + str(len(d.get("rules", {}).get(
+                    "inbound", []))) + " inbound, " + str(len(d.get(
+                    "rules", {}).get("outbound", []))) + " outbound)"
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_devices_list(
+            firewall_id: int,
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォールが守っている機器の一覧。"""
+            try:
+                d = await _lin_post("/firewalls/devices/list", {
+                    "firewall_id": firewall_id,
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "devices", d.get("data", []),
+                    ["id", "entity", "created", "updated"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_devices_add(
+            firewall_id: int,
+            entity_id: int,
+            entity_type: str,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォールに機器を紐づける。
+
+            Args:
+              firewall_id: 必須
+              entity_id: 紐づける Linode / NodeBalancer の ID
+              entity_type: "linode" / "nodebalancer" / "interface"
+              account_id: 省略可
+            """
+            try:
+                d = await _lin_post("/firewalls/devices/add", {
+                    "firewall_id": firewall_id,
+                    "entity_id": entity_id,
+                    "entity_type": entity_type,
+                    "account_id": account_id,
+                })
+                dev = d.get("device", {})
+                return (
+                    "紐づけ成功\nid: " + str(dev.get("id", "")) +
+                    "\nentity: " + str(dev.get("entity", {}))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_firewalls_devices_remove(
+            firewall_id: int,
+            device_id: int,
+            account_id: str = "",
+        ) -> str:
+            """ファイアウォールの紐づけ解除 (冪等)。"""
+            try:
+                d = await _lin_post("/firewalls/devices/remove", {
+                    "firewall_id": firewall_id,
+                    "device_id": device_id,
+                    "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "解除成功 id=" + str(d.get("id", ""))
+                return "既に紐づいていない (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Events (監査ログ)
+        # ==============================================================
+        @mcp.tool()
+        async def linode_events_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """Linode アカウントの監査イベント一覧 (直近順)。"""
+            try:
+                d = await _lin_post("/events/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "events", d.get("data", []),
+                    ["id", "action", "status", "created", "entity",
+                     "username", "message"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_events_get(
+            event_id: int,
+            account_id: str = "",
+        ) -> str:
+            """特定イベントの詳細。"""
+            try:
+                d = await _lin_post("/events/get", {
+                    "event_id": event_id, "account_id": account_id,
+                })
+                return str(d.get("event", {}))
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # NodeBalancers
+        # ==============================================================
+        @mcp.tool()
+        async def linode_nodebalancers_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """NodeBalancer 一覧。"""
+            try:
+                d = await _lin_post("/nodebalancers/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "nodebalancers", d.get("data", []),
+                    ["id", "label", "region", "ipv4", "ipv6",
+                     "hostname", "tags", "created"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_nodebalancers_get(
+            nodebalancer_id: int,
+            account_id: str = "",
+        ) -> str:
+            """NodeBalancer 詳細。"""
+            try:
+                d = await _lin_post("/nodebalancers/get", {
+                    "nodebalancer_id": nodebalancer_id,
+                    "account_id": account_id,
+                })
+                return str(d.get("nodebalancer", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_nodebalancers_delete(
+            nodebalancer_id: int,
+            account_id: str = "",
+        ) -> str:
+            """NodeBalancer 削除 (冪等)。 戻せない。"""
+            try:
+                d = await _lin_post("/nodebalancers/delete", {
+                    "nodebalancer_id": nodebalancer_id,
+                    "account_id": account_id,
+                })
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # 読み取り補助
+        # ==============================================================
+        @mcp.tool()
+        async def linode_volumes_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """仮想ディスク (Block Storage Volume) 一覧。"""
+            try:
+                d = await _lin_post("/volumes/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "volumes", d.get("data", []),
+                    ["id", "label", "region", "size", "status",
+                     "linode_id", "tags", "created"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_domains_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """DNS ゾーン一覧。"""
+            try:
+                d = await _lin_post("/domains/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "domains", d.get("data", []),
+                    ["id", "domain", "type", "status", "soa_email",
+                     "tags"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_images_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """Image 一覧 (public image を含む)。"""
+            try:
+                d = await _lin_post("/images/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "images", d.get("data", []),
+                    ["id", "label", "vendor", "is_public", "size",
+                     "status", "deprecated"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_regions_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """配置先地域一覧 (region id を調べるのに使う)。"""
+            try:
+                d = await _lin_post("/regions/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "regions", d.get("data", []),
+                    ["id", "country", "label", "status", "capabilities"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_types_list(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """インスタンス種別 (プラン) 一覧 (type id を調べるのに使う)。"""
+            try:
+                d = await _lin_post("/types/list", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "types", d.get("data", []),
+                    ["id", "label", "class", "vcpus", "memory", "disk",
+                     "network_out", "price"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_account_get(
+            account_id: str = "",
+        ) -> str:
+            """Linode アカウント情報 (請求先、 残高、 EuroVAT など)。"""
+            try:
+                d = await _lin_post("/account/get", {
+                    "account_id": account_id,
+                })
+                return str(d.get("account", {}))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def linode_account_invoices(
+            page: int = 1,
+            page_size: int = 100,
+            account_id: str = "",
+        ) -> str:
+            """請求書一覧 (直近順)。"""
+            try:
+                d = await _lin_post("/account/invoices", {
+                    "page": page, "page_size": page_size,
+                    "account_id": account_id,
+                })
+                return _fmt_items(
+                    "invoices", d.get("data", []),
+                    ["id", "label", "date", "total", "subtotal", "tax"],
+                    _page_info(d),
+                )
+            except Exception as e:
+                return _err(e)

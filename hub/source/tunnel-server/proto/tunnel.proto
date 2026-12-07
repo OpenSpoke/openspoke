@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package openspoke.tunnel.v1;
+
+option go_package = "github.com/OpenSpoke/openspoke-tunnel/proto;tunnelpb";
+
+// Tunnel service.
+//
+// spoke が Connect(stream) を hub に張り、hub はこの stream を掴んでいる間
+// spoke 内 endpoint (デフォルト mcp-company1:8000) に届く仮想 TCP を
+// 何本でも作れる。
+service Tunnel {
+  rpc Connect(stream ClientFrame) returns (stream ServerFrame);
+}
+
+// hub -> spoke に送るフレーム。
+message ServerFrame {
+  // hub 側で採番した仮想 TCP コネクション ID。 0 は制御用 (handshake / ping)。
+  uint64 stream_id = 1;
+
+  oneof kind {
+    HandshakeChallenge challenge = 10;
+    OpenStream open = 20;
+    Data data = 21;
+    CloseStream close = 22;
+    Ping ping = 30;
+    // Phase 1 (アプリケーションスポーク): hub kernel からの HTTP 応答を
+    // 元の HttpRequest と同じ stream_id で返す。
+    HttpResponse http_response = 40;
+  }
+}
+
+// spoke -> hub に送るフレーム。
+message ClientFrame {
+  uint64 stream_id = 1;
+
+  oneof kind {
+    HandshakeResponse handshake = 10;
+    Data data = 21;
+    CloseStream close = 22;
+    Pong pong = 30;
+    // Phase 1 (アプリケーションスポーク、 SPOKE_ID が "app-" 接頭辞):
+    // hub kernel を叩く 1 回分の HTTP 要求。 stream_id は spoke 側で発番し、
+    // hub 側から返る HttpResponse と対応付ける。
+    HttpRequest http_request = 40;
+  }
+}
+
+// hub -> spoke: 認証チャレンジ。
+message HandshakeChallenge {
+  bytes nonce = 1;        // 32 byte random
+  int64 issued_at = 2;    // unix millis
+}
+
+// spoke -> hub: チャレンジへの応答。
+message HandshakeResponse {
+  string spoke_id = 1;
+  bytes signature = 2;    // Phase 1: pre-shared token bytes,
+                          // Phase 3: Ed25519(nonce || spoke_id || issued_at)
+  string tunnel_client_ver = 3;
+}
+
+// hub -> spoke: 新規仮想 TCP 接続の開始。
+message OpenStream {
+  string protocol = 1;    // v0 は "tcp" のみ
+  string target = 2;      // v0 は tunnel-client の TARGET env 固定
+                          // (例: "mcp-company1:8000")
+}
+
+message Data { bytes payload = 1; }
+message CloseStream { bool half = 1; string reason = 2; }
+message Ping { int64 sent_at = 1; }
+message Pong { int64 sent_at = 1; }
+
+// アプリケーションスポーク (kind=application、 SPOKE_ID が "app-" 接頭辞) が
+// hub kernel を叩く 1 回分の HTTP 要求。 tunnel-server 側は SPOKE_ID の
+// 接頭辞・ token・ 経路許可一覧の 3 段判定を通した後、 hub kernel の
+// http://rag-backend-kernel.rag-company1.svc.cluster.local:8000 に転送する。
+// host / scheme は tunnel-server 側で固定するので spoke からは指定できない。
+message HttpRequest {
+  string method = 1;                   // GET / POST / PUT / DELETE 等
+  string path = 2;                     // "/core/orchestrator/triage" 等
+  map<string, string> headers = 3;     // Content-Type 等 (Authorization 系は上書きされ得る)
+  bytes body = 4;
+}
+
+// hub kernel の応答をアプリケーションスポークに返す。
+// tunnel-server が判定で拒否した場合も HttpResponse で 403 を返す。
+message HttpResponse {
+  uint32 status = 1;                   // 200 / 403 / 502 等
+  map<string, string> headers = 2;
+  bytes body = 3;
+}

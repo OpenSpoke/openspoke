@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "rag-backend-cpu-offline",
+  "branch": "main",
+  "jobs": [
+    {
+      "name": "image",
+      "workdir": "hub/source/backend-frontend",
+      "dockerfile": "Dockerfile.backend.cpu",
+      "image_push": "registry.example.com/rag-backend-cpu-offline",
+      "cpu": "4",
+      "memory": "8Gi"
+    }
+  ]
+}

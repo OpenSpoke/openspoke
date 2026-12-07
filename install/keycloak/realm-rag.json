@@ -1,0 +1,104 @@
+{
+  "realm": "rag",
+  "displayName": "OpenSpoke",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "bruteForceProtected": true,
+  "roles": {
+    "realm": [
+      {
+        "name": "openspoke_admin",
+        "description": "OpenSpoke の管理者。全クラスター・全モジュールを操作できる"
+      },
+      {
+        "name": "auditor",
+        "description": "監査記録を読める"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "rag-frontend1",
+      "name": "OpenSpoke 画面 (oauth2-proxy)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "__OAUTH2_CLIENT_SECRET__",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["https://__LLM_HOST__/oauth2/callback"],
+      "webOrigins": ["https://__LLM_HOST__"],
+      "attributes": {
+        "post.logout.redirect.uris": "https://__LLM_HOST__/*"
+      }
+    },
+    {
+      "clientId": "mcp-server",
+      "name": "OpenSpoke MCP",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "__MCP_CLIENT_SECRET__",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "redirectUris": ["https://__MCP_HOST__/*", "https://claude.ai/api/mcp/auth_callback"],
+      "webOrigins": ["+"]
+    },
+    {
+      "clientId": "openspoke-admin-api",
+      "name": "OpenSpoke 画面のユーザー管理",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "__ADMIN_API_CLIENT_SECRET__",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true
+    }
+  ],
+  "users": [
+    {
+      "username": "__ADMIN_USERNAME__",
+      "enabled": true,
+      "email": "__ADMIN_EMAIL__",
+      "emailVerified": true,
+      "firstName": "OpenSpoke",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "__ADMIN_PASSWORD__",
+          "temporary": true
+        }
+      ],
+      "realmRoles": ["default-roles-rag", "openspoke_admin"]
+    },
+    {
+      "username": "service-account-mcp-server",
+      "enabled": true,
+      "serviceAccountClientId": "mcp-server",
+      "realmRoles": ["default-roles-rag"]
+    },
+    {
+      "username": "service-account-openspoke-admin-api",
+      "enabled": true,
+      "serviceAccountClientId": "openspoke-admin-api",
+      "realmRoles": ["default-roles-rag"],
+      "clientRoles": {
+        "realm-management": ["view-users", "query-users", "manage-users", "view-realm"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+#  Ollama にモデルを取り込む Job。install.sh models が apply する。
+#  kernel が使うのは gemma2:9b (ローカル LLM) と bge-m3 (後方互換の埋め込み)。
+#  モデルは Ollama の PVC に残るので、取り込みは最初の 1 回だけでよい。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ollama-pull-models
+  namespace: rag
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: pull
+          image: __CURL_IMAGE__
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              URL=http://ollama.rag.svc.cluster.local:11434
+              until curl -sf "$URL/api/tags" >/dev/null; do
+                echo "Ollama の起動を待っています"
+                sleep 5
+              done
+              for m in gemma2:9b bge-m3; do
+                echo "取り込み: $m"
+                curl -sf -X POST "$URL/api/pull" -H 'Content-Type: application/json' \
+                  -d "{\"model\": \"$m\", \"stream\": false}"
+                echo
+              done
+              curl -sf "$URL/api/tags"

@@ -1,0 +1,310 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-gitlab-account
+  namespace: rag-company1
+data:
+  gitlab_account.py: |
+    """
+    gitlab_account.py
+    ====================================================================
+    GitLab Account Resolver (credentials 一本化後)
+
+    2026-12-03 変更: GitLab の利用者スコープアカウントを credentials 画面
+    (git_credentials) に統合した。 本モジュールは以下だけを提供する:
+      - resolve_gitlab_token(): gitlab_ops や MCP から呼ばれるトークン解決
+      - router (/core/gitlab-account): health と、旧 secretary_gitlab_accounts
+        の 1 回だけの移行 (起動時スレッド) のためのダミー prefix
+
+    旧 /core/gitlab-account/{add,list,update,delete} エンドポイントと、
+    それを呼んでいた MCP ツール (add/list/update/delete_gitlab_account) は
+    廃止した。 登録・差し替え・削除はフロントエンドの credentials 画面
+    (/core/git_credentials/*) から行う。
+
+    移行ロジック (起動後 1 回):
+      旧 index secretary_gitlab_accounts の全文書を読み、
+      git_credentials の user:gitlab:{user_id} に PUT する。
+      PUT 側は secret_share_client 経由で token を secret-share に預け、
+      OpenSearch 側には token_store="secret-share" だけが残る。
+      移行済みフラグ (migrated_at) を立て、再起動しても二重投入しない。
+      移行後の旧 index 削除は人手で行う (動作確認の後に落とす)。
+    """
+    from __future__ import annotations
+
+    import logging
+    import os
+    import threading
+    import time
+    from typing import Any, Dict, Optional
+
+    from fastapi import APIRouter
+
+    try:
+        import requests
+        _REQUESTS_AVAILABLE = True
+    except ImportError:
+        _REQUESTS_AVAILABLE = False
+
+    logger = logging.getLogger(__name__)
+
+    router = APIRouter(prefix="/core/gitlab-account", tags=["gitlab-account"])
+
+
+    # ==================================================================
+    # 定数
+    # ==================================================================
+    OPENSEARCH_URL = os.environ.get(
+        "OPENSEARCH_URL",
+        "http://opensearch.opensearch.svc.cluster.local:9200",
+    )
+    OS_INDEX_LEGACY = "secretary_gitlab_accounts"
+
+
+    # ==================================================================
+    # token 解決 (kernel 内部 API)
+    # ==================================================================
+    def resolve_gitlab_token(
+        user_id: Optional[str] = None,
+        gitlab_host: Optional[str] = None,
+        owner: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """user_id (と gitlab_host、 owner) に紐づく GitLab token を返す。
+
+        2026-12-03 変更: 以前は secretary_gitlab_accounts を 1 段目に見ていたが、
+        credentials 一本化に伴い git_credentials の user スコープを見るようにした。
+        既存の secretary_gitlab_accounts は起動時スレッドで git_credentials に移す。
+
+        解決順:
+          1. user_id 指定あり + git_credentials の user:gitlab:{user_id} あり
+             → そのユーザー token (host 指定時は保存 host と一致必須)
+          2. gitlab_host + owner 指定あり + git_credentials の
+             org:gitlab:{host}:{owner} があれば → その組織 token
+          3. os.environ["GITLAB_TOKEN"] + ["GITLAB_HOST"] フォールバック
+             (漸進的移行のため許可、 警告付き)
+          4. どれも無ければ RuntimeError
+
+        Args:
+            user_id: 利用者の preferred_username または email
+                     (None / 空文字なら 1. をスキップ)
+            gitlab_host: GitLab hostname
+                        (例: "gitlab.example.com"、 None 可)
+            owner:   GitLab 組織 (group) 名 (canonical form、
+                     None なら 2. をスキップ)
+
+        Returns:
+            {"token": <PAT>, "host": <hostname>,
+             "base_url": "https://{host}/api/v4"}
+
+        Raises:
+            RuntimeError: token が見つからない場合
+        """
+        # 1. 利用者スコープ token を試す (git_credentials 保管庫)
+        if user_id:
+            try:
+                from git_credentials import resolve_gitlab_token_for_user
+                user_token = resolve_gitlab_token_for_user(
+                    user_id, gitlab_host or ""
+                )
+                if user_token:
+                    resolved_host = gitlab_host
+                    if not resolved_host:
+                        try:
+                            from git_credentials import (
+                                _os_get as _gc_get,
+                                _doc_id as _gc_doc_id,
+                            )
+                            doc = _gc_get(_gc_doc_id("user", "gitlab", user_id))
+                            if doc and doc.get("host"):
+                                resolved_host = doc["host"]
+                        except Exception:
+                            pass
+                    if resolved_host:
+                        return {
+                            "token": user_token,
+                            "host": resolved_host,
+                            "base_url": f"https://{resolved_host}/api/v4",
+                        }
+            except Exception as _e:
+                logger.warning(
+                    f"[GITLAB_ACCOUNT] git_credentials user lookup failed: {_e}"
+                )
+
+        # 2. 組織スコープ token を試す (git_credentials 保管庫)
+        if gitlab_host and owner:
+            try:
+                from git_credentials import resolve_gitlab_token_for_org
+                org_token = resolve_gitlab_token_for_org(gitlab_host, owner)
+                if org_token:
+                    return {
+                        "token": org_token,
+                        "host": gitlab_host,
+                        "base_url": f"https://{gitlab_host}/api/v4",
+                    }
+            except Exception as _e:
+                logger.warning(
+                    f"[GITLAB_ACCOUNT] git_credentials org lookup failed: {_e}"
+                )
+
+        # 3. システム共通 token フォールバック (漸進的移行のため、 警告付き)
+        env_token = os.environ.get("GITLAB_TOKEN")
+        env_host = os.environ.get("GITLAB_HOST")
+        if env_token and env_host:
+            logger.warning(
+                "[GITLAB_ACCOUNT] using env GITLAB_TOKEN/GITLAB_HOST "
+                "(migrate to git_credentials store); "
+                f"user_id={user_id!r} gitlab_host={gitlab_host!r} "
+                f"owner={owner!r}"
+            )
+            return {
+                "token": env_token,
+                "host": env_host,
+                "base_url": f"https://{env_host}/api/v4",
+            }
+
+        # 4. どれも無い
+        raise RuntimeError(
+            "GitLab token not available: "
+            "no user token, no org token in credentials store, "
+            "and no GITLAB_TOKEN/GITLAB_HOST environment"
+        )
+
+
+    # ==================================================================
+    # 旧 secretary_gitlab_accounts → git_credentials 移行 (起動時 1 回)
+    # ==================================================================
+    #   旧 index の全文書を読み、 git_credentials の user:gitlab:{user_id}
+    #   に PUT する。 git_credentials 側は _os_put が secret-share に預ける
+    #   実装になっているため、 平文は OpenSearch に書かれない。
+    #   同じ user_id に既に保管庫がある場合は上書きしない (安全側)。
+    #   値のログ出力なし。 複数 Pod が同時に走っても結果は同じ。
+    def _migrate_secretary_accounts_to_git_credentials() -> int:
+        if not _REQUESTS_AVAILABLE:
+            return 0
+        try:
+            from git_credentials import (
+                _os_get as _gc_get,
+                _os_put as _gc_put,
+                _doc_id as _gc_doc_id,
+                _now_iso as _gc_now,
+            )
+        except Exception as e:
+            logger.warning(
+                f"[GITLAB_ACCOUNT] git_credentials helpers unavailable: {e}"
+            )
+            return 0
+        # 旧 index の存在確認 (無ければ何もしない)
+        try:
+            head = requests.head(
+                f"{OPENSEARCH_URL}/{OS_INDEX_LEGACY}", timeout=5
+            )
+            if head.status_code >= 400:
+                return 0
+        except Exception:
+            return 0
+        try:
+            resp = requests.post(
+                f"{OPENSEARCH_URL}/{OS_INDEX_LEGACY}/_search",
+                json={"query": {"match_all": {}}, "size": 1000},
+                headers={"Content-Type": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return 0
+            hits = (resp.json() or {}).get("hits", {}).get("hits", []) or []
+        except Exception as e:
+            logger.warning(
+                f"[GITLAB_ACCOUNT] legacy search failed: {e}"
+            )
+            return 0
+
+        moved = 0
+        for h in hits:
+            src = h.get("_source") or {}
+            user_id = src.get("user_id") or ""
+            token = src.get("token") or ""
+            host = src.get("gitlab_host") or ""
+            if not user_id or not token or not host:
+                continue
+            new_doc_id = _gc_doc_id("user", "gitlab", user_id)
+            # 既存を上書きしない (手動登録済みを尊重)
+            if _gc_get(new_doc_id):
+                logger.info(
+                    f"[GITLAB_ACCOUNT] migrate skip (existing): {new_doc_id}"
+                )
+                continue
+            new_doc = {
+                "provider": "gitlab",
+                "host": host,
+                "scope_type": "user",
+                "scope_id": user_id,
+                "token": token,
+                "api_base_url": f"https://{host}/api/v4",
+                "note": (
+                    "secretary_gitlab_accounts からの移行 "
+                    f"(旧 account_id={src.get('account_id', '')})"
+                ),
+                "created_at": src.get("created_at") or _gc_now(),
+                "updated_at": _gc_now(),
+            }
+            if _gc_put(new_doc_id, new_doc):
+                moved += 1
+                logger.info(
+                    f"[GITLAB_ACCOUNT] migrated {new_doc_id}"
+                )
+            else:
+                logger.warning(
+                    f"[GITLAB_ACCOUNT] migrate put failed: {new_doc_id}"
+                )
+        if moved:
+            logger.info(
+                f"[GITLAB_ACCOUNT] moved {moved} legacy account(s) "
+                f"to git_credentials"
+            )
+        return moved
+
+
+    def _migrate_loop() -> None:
+        # kernel 本体の起動を待ってから
+        time.sleep(25)
+        for attempt in range(1, 6):
+            try:
+                _migrate_secretary_accounts_to_git_credentials()
+                return
+            except Exception as e:
+                logger.warning(
+                    f"[GITLAB_ACCOUNT] migrate attempt {attempt} failed: {e}"
+                )
+                time.sleep(60)
+
+
+    if _REQUESTS_AVAILABLE:
+        threading.Thread(
+            target=_migrate_loop,
+            name="gitlab-account-migrate",
+            daemon=True,
+        ).start()
+
+
+    # ==================================================================
+    # Endpoints
+    # ==================================================================
+    @router.get("/health")
+    async def health() -> Dict[str, Any]:
+        """gitlab_account モジュールの health check。
+        登録・差し替え・削除は credentials 画面 (/core/git_credentials/*) に移行済み。"""
+        opensearch_ok = False
+        if _REQUESTS_AVAILABLE:
+            try:
+                resp = requests.head(OPENSEARCH_URL, timeout=3)
+                opensearch_ok = resp.status_code < 500
+            except Exception:
+                opensearch_ok = False
+        return {
+            "ok": True,
+            "module": "gitlab_account",
+            "opensearch_reachable": opensearch_ok,
+            "note": (
+                "add/list/update/delete は廃止。 credentials 画面 "
+                "(/core/git_credentials/*) で管理する。"
+            ),
+        }

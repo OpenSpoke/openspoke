@@ -1,0 +1,19 @@
+---
+#  他スポーククラスターを対象にする 1 回きりの検査で、
+#  対象クラスター名を vuln-scanner-cluster CronJob に envFrom で
+#  流し込むための ConfigMap。
+#
+#  API /api/vuln_scanner_run_cluster がこの ConfigMap を
+#  kubectl patch で書き換え、 続けて kubectl create job
+#  --from=cronjob/vuln-scanner-cluster で Job を起こす。
+#  この Pod は起動時に envFrom で SCAN_TARGET_CLUSTER を読む。
+#
+#  値はただの初期値で、 実行のたびに API が上書きする。
+#  同時に 2 本走らせない前提 (API 側で active Job を確認)。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vuln-scan-cluster-env
+  namespace: security
+data:
+  SCAN_TARGET_CLUSTER: "rag"

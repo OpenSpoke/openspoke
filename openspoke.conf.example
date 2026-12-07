@@ -1,0 +1,50 @@
+# OpenSpoke インストーラーの設定
+#
+# 普段は bash install.sh all (または bash install.sh config) が尋ねて openspoke.conf を作るので、
+# このファイルを直接写す必要はない。尋ねない項目を変えるときや、尋ねずに実行するとき
+# (OPENSPOKE_NONINTERACTIVE=1) は、cp openspoke.conf.example openspoke.conf で写して書く。
+# openspoke.conf は Git に入れない (.gitignore 済み)。
+
+# ---- 必須 ----
+
+# Cloudflare で DNS を管理しているドメイン (Cloudflare の「ゾーン」の名前)。
+# OpenSpoke は次のホスト名を使う (HOST_PREFIX が openspoke のとき)。
+#   openspoke-llm.<DOMAIN>   画面
+#   openspoke-auth.<DOMAIN>  認証 (Keycloak)
+#   openspoke-mcp.<DOMAIN>   MCP エンドポイント
+#   openspoke-git.<DOMAIN>   コンテナレジストリ (ノードがイメージを取りに来る口)
+# 既に同じ名前の DNS レコードがあると、壊さないように install.sh が止まる。
+DOMAIN=example.com
+
+# Cloudflare の API トークン。要る権限:
+#   アカウント  Cloudflare Tunnel  編集
+#   ゾーン      DNS                編集
+#   ゾーン      ゾーン             読み取り
+# Cloudflare にログインした状態で次のリンクを開くと、この 3 つが入った作成画面が開く
+# (作り方は docs/installation/prerequisites.md の「API トークン」)。
+#   https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&accountId=%2A&zoneId=all&name=OpenSpoke
+CLOUDFLARE_API_TOKEN=
+
+# ---- 任意 (書かなければ既定値) ----
+
+# ホスト名の接頭辞。既定は openspoke。1 つのドメインに 2 つ目のハブを立てるときなどに変える。
+#HOST_PREFIX=openspoke
+
+# ハブのクラスターの名前。ハブの画面や道具 (クラスターの一覧、cluster_kubectl など) で
+# このクラスターを指すときに使う。既定は <HOST_PREFIX>-hub (例 openspoke-hub)。
+# 小文字の英数字とハイフンで 63 文字まで。導入した後に変えると古い名前の登録が残るので、
+# 決めたら変えないこと。
+#HUB_CLUSTER_NAME=openspoke-hub
+
+# PVC に使う StorageClass。空ならクラスターの既定の StorageClass を使う。
+#STORAGE_CLASS=
+
+# 画面に最初にログインする管理者
+#ADMIN_USERNAME=admin
+#ADMIN_EMAIL=admin@example.com
+
+# Cloudflare のアカウントが複数あり、ゾーンから決まらないときだけ書く
+#CLOUDFLARE_ACCOUNT_ID=
+
+# Fleet の版
+#FLEET_VERSION=0.15.1

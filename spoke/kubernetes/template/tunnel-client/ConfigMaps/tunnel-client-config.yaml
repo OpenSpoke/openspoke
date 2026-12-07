@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tunnel-client-config
+  namespace: rag-spoke
+data:
+  # 全 6 spoke 共通の設定。
+  # spoke_id は spoke ごとに異なるため tunnel-client-secret (Secret) に配置。
+  #   ConfigMap: 全 spoke 共通の値 (本ファイル)
+  #   Secret:    spoke ごとに異なる spoke_id と token
+  hub_url: "hub.example.com:443"
+  target: "mcp-company1.rag-spoke.svc.cluster.local:8000"
+  # insecure=false: TLS を有効化 (hub.example.com は Cloudflare Edge が TLS 終端)
+  insecure: "false"

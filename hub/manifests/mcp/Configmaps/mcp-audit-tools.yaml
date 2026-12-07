@@ -1,0 +1,228 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-audit-tools
+  namespace: mcp
+data:
+  audit_tools.py: |
+    # -*- coding: utf-8 -*-
+    # 監査ベース (audit base) のツール。
+    #
+    # 目的:
+    #   AI に依頼した仕事が正しく実行されているかを、 外から測って残す。
+    #   作業した本人の自己申告ではなく、 測った値だけを時系列で積む。
+    #
+    # 守ること:
+    #   - 追記のみ。 書き換えと削除のツールは作らない。
+    #   - 書き込みは auditor 役割の保有者だけ。
+    #     openspoke_admin であっても auditor が無ければ使えない (素通しなし)。
+    #   - 役割の無い利用者には、 書き込みのツールが list_tools にも出ない。
+    #   - 読むツールは誰でも使える。
+    #
+    # 監査内容 (audit_specs) について:
+    #   何をどう測るかの定め。監査されるのは AI なので、**AI は読めるが
+    #   書けない**。読めなければ監査が回らないので、読むツールを置く。
+    #   書き換えるのは人だけで、経路は画面 (/api/auditspec) のみ。
+    #   ここに書き込みのツールを作ってはいけない。
+    #
+    # 置き場所:
+    #   OpenSearch index "audit_records" / "audit_specs"
+    #   (いずれも kernel の /core/opensearch/request 経由)。
+
+    import json as _json
+    from datetime import datetime, timezone
+
+    AUDIT_INDEX = "audit_records"
+    SPEC_INDEX = "audit_specs"
+    SPEC_DOC_ID = "current"
+    AUDITOR_ROLE = "auditor"
+
+    # 役割の無い利用者から隠すツールの名前。
+    AUDITOR_ONLY_TOOLS = {"audit_record"}
+
+
+    def register_audit_tools(mcp, ensure_kernel_url, client, get_roles, get_username):
+        """監査ベースのツールを mcp に登録する。
+
+        Args:
+            mcp:               FastMCP の実体
+            ensure_kernel_url: kernel の URL を返す関数
+            client:            httpx の非同期クライアント
+            get_roles:         現在の利用者の realm role 一覧を返す関数
+            get_username:      現在の利用者の preferred_username を返す関数
+        """
+
+        def _is_auditor() -> bool:
+            try:
+                return AUDITOR_ROLE in (get_roles() or [])
+            except Exception:
+                return False
+
+        async def _os(method: str, path: str, body=None):
+            kernel = ensure_kernel_url()
+            payload = {"method": method, "path": path}
+            if body is not None:
+                payload["body"] = body
+            resp = await client.post(f"{kernel}/core/opensearch/request", json=payload)
+            resp.raise_for_status()
+            return resp.json()
+
+        # ── 書き込み (auditor 役割が要る) ─────────────────────────────
+
+        @mcp.tool()
+        async def audit_record(
+            subject: str,
+            task: str,
+            verdict: str,
+            metrics: dict = None,
+            evidence: str = "",
+            note: str = "",
+        ) -> str:
+            """監査ベースに 1 件追記する (追記のみ。 書き換えも削除もできない)。
+
+            auditor 役割を持つアカウントだけが使える。 openspoke_admin は関係ない。
+
+            Args:
+                subject:  監査の対象 (例: "shoppingapp-rust")
+                task:     依頼の中身 (例: "薄い入れ物に中身を追記する")
+                verdict:  判定。 "合格" / "不合格" / "変化なし" のいずれか
+                metrics:  測った値の辞書 (例: {"実コード行": 25570, "原本の実数": 551})
+                evidence: 何を見てそう言うか (例: "a8ab4e6..2e77cce 37 コミット")
+                note:     所見 (1 行から数行)
+            """
+            if not _is_auditor():
+                return "このツールは auditor 役割を持つアカウントだけが使えます。"
+            if not subject or not verdict:
+                return "エラー: subject と verdict は必須です。"
+            doc = {
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "recorded_by": get_username() or "(不明)",
+                "subject": subject,
+                "task": task or "",
+                "verdict": verdict,
+                "metrics": metrics or {},
+                "evidence": evidence or "",
+                "note": note or "",
+            }
+            data = await _os("POST", f"/{AUDIT_INDEX}/_doc", doc)
+            status = data.get("status_code", 0)
+            if status not in (200, 201):
+                return f"監査ベースへの追記に失敗しました: status={status}, {str(data.get('error', ''))[:200]}"
+            rid = (data.get("json") or {}).get("_id", "")
+            return f"監査ベースに追記しました。 record_id={rid} subject={subject} verdict={verdict}"
+
+        # ── 読み取り (誰でも使える) ───────────────────────────────────
+
+        @mcp.tool()
+        async def audit_search(subject: str = "", limit: int = 20) -> str:
+            """監査ベースを新しい順に読む。 役割は要らない。
+
+            Args:
+                subject: 対象で絞る (省略すると全部)
+                limit:   件数 (既定 20、 最大 200)
+            """
+            limit = max(1, min(int(limit or 20), 200))
+            query = {"match_all": {}} if not subject else {"term": {"subject.keyword": subject}}
+            body = {"size": limit, "query": query, "sort": [{"recorded_at": "desc"}]}
+            data = await _os("POST", f"/{AUDIT_INDEX}/_search", body)
+            status = data.get("status_code", 0)
+            if status == 404:
+                return "監査ベースにはまだ 1 件もありません。"
+            if status != 200:
+                return f"監査ベースの読み取りに失敗しました: status={status}"
+            hits = ((data.get("json") or {}).get("hits") or {}).get("hits") or []
+            if not hits:
+                return "該当する記録はありません。"
+            lines = [f"## 監査の記録 ({len(hits)} 件、 新しい順)\n"]
+            for h in hits:
+                s = h.get("_source") or {}
+                lines.append(f"### {s.get('recorded_at', '')}  {s.get('subject', '')}  **{s.get('verdict', '')}**")
+                lines.append(f"- record_id: `{h.get('_id', '')}`")
+                lines.append(f"- 記録者: {s.get('recorded_by', '')}")
+                if s.get("task"):
+                    lines.append(f"- 依頼: {s['task']}")
+                if s.get("metrics"):
+                    lines.append(f"- 測った値: {_json.dumps(s['metrics'], ensure_ascii=False)}")
+                if s.get("evidence"):
+                    lines.append(f"- 根拠: {s['evidence']}")
+                if s.get("note"):
+                    lines.append(f"- 所見: {s['note']}")
+                lines.append("")
+            return "\n".join(lines)
+
+        @mcp.tool()
+        async def audit_get(record_id: str) -> str:
+            """監査ベースの 1 件を record_id で読む。 役割は要らない。"""
+            if not record_id:
+                return "エラー: record_id が指定されていません。"
+            data = await _os("GET", f"/{AUDIT_INDEX}/_doc/{record_id}")
+            status = data.get("status_code", 0)
+            if status != 200:
+                return f"見つかりませんでした (status={status})。"
+            s = ((data.get("json") or {}).get("_source")) or {}
+            return "## 監査の記録 1 件\n\n```json\n" + _json.dumps(s, ensure_ascii=False, indent=2) + "\n```"
+
+        @mcp.tool()
+        async def audit_spec_get() -> str:
+            """監査内容 (何をどう測るかの定め) を読む。 役割は要らない。
+
+            監査を始める前に必ずこれを読む。測り方、しきい値、判定の条件、
+            手抔きの印、守ることが入っている。
+
+            **この中身を AI は書き換えられない。** 直すのは人で、
+            画面 (/audit の「監査内容」) から行う。
+            内容に疑問があるときは、勝手に解釈を曲げず、利用者に伝える。
+            """
+            data = await _os("GET", f"/{SPEC_INDEX}/_doc/{SPEC_DOC_ID}")
+            status = data.get("status_code", 0)
+            if status == 404:
+                return (
+                    "監査内容はまだ保存されていません。\n"
+                    "画面 /audit の「監査内容」で人が保存すると読めるようになります。"
+                )
+            if status != 200:
+                return f"監査内容の読み取りに失敗しました (status={status})。"
+            src = ((data.get("json") or {}).get("_source")) or {}
+            spec = src.get("spec")
+            if spec is None:
+                return "監査内容の形が想定と違います (spec がありません)。"
+            head = [
+                "## 監査内容 (audit_specs / current)",
+                "",
+                f"- 最終更新: {src.get('updated_at', '')}",
+            ]
+            if src.get("updated_by"):
+                head.append(f"- 更新した人: {src['updated_by']}")
+            head += [
+                "- この定めは AI からは書き換えられない (画面から人が直す)",
+                "",
+                "```json",
+                _json.dumps(spec, ensure_ascii=False, indent=2),
+                "```",
+            ]
+            return "\n".join(head)
+
+        # ── 役割の無い利用者から audit_record を隠す ──────────────────
+        # FastMCP の中身に手を入れるので、 失敗しても本体が止まらないように
+        # 必ず try で包む。 隠せなかった場合でもツールの中で役割を見ているので、
+        # 使うことはできない。
+        try:
+            _tm = getattr(mcp, "_tool_manager", None)
+            if _tm is not None and hasattr(_tm, "list_tools"):
+                _orig_list_tools = _tm.list_tools
+
+                def _list_tools_filtered(*args, **kwargs):
+                    tools = _orig_list_tools(*args, **kwargs)
+                    try:
+                        if _is_auditor():
+                            return tools
+                        return [t for t in tools if getattr(t, "name", "") not in AUDITOR_ONLY_TOOLS]
+                    except Exception:
+                        return tools
+
+                _tm.list_tools = _list_tools_filtered
+                print("[audit] list_tools filter installed", flush=True)
+            else:
+                print("[audit] list_tools filter not installed (tool manager not found)", flush=True)
+        except Exception as e:
+            print(f"[audit] list_tools filter not installed: {e}", flush=True)

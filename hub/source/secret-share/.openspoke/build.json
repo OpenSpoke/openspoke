@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "secret-share",
+  "branch": "main",
+  "jobs": [
+    {
+      "name": "image",
+      "workdir": "hub/source/secret-share",
+      "dockerfile": "Dockerfile",
+      "image_push": "registry.example.com/openspoke-secret-share",
+      "cpu": "4",
+      "memory": "8Gi"
+    }
+  ]
+}

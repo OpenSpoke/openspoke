@@ -1,0 +1,20 @@
+---
+#  保管役のデータを置く PV の例 (NFS)。 base の PVC が volumeName でこの PV に bind する。
+#  server と path は、 自分の環境の NFS サーバーに替えて使う。
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: secret-share-holder-data-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    name: secret-share-holder-data-static
+    namespace: rag-spoke
+  nfs:
+    server: nfs.example.com
+    path: /export/secret-share-holder

@@ -1,0 +1,21 @@
+#  ハブの各モジュールを配る Fleet の GitRepo。install.sh fleet が apply する。
+#
+#  fleet-local の GitRepo は、Fleet を入れたクラスター自身 (local) に配る。
+#  見るのはクラスターの中の Gitea なので、外部の Git サービスには依存しない。
+#  paths は install.sh の HUB_MODULES から埋める。
+apiVersion: fleet.cattle.io/v1alpha1
+kind: GitRepo
+metadata:
+  name: openspoke-hub
+  namespace: fleet-local
+spec:
+  repo: http://gitea-http.gitea.svc.cluster.local:3000/openspoke/openspoke.git
+  branch: main
+  clientSecretName: openspoke-gitea
+  pollingInterval: 1m
+  #  GitRepo を消してもハブのリソースは消さない (誤操作でハブ全体が止まらないように)
+  keepResources: true
+  paths:
+__PATHS__
+  targets:
+    - clusterName: local

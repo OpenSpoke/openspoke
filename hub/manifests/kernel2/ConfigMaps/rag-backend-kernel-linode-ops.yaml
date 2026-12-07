@@ -1,0 +1,1125 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-linode-ops
+  namespace: rag-company1
+data:
+  linode_ops.py: |
+    """
+    linode_ops.py
+    ====================================================================
+    Linode API v4 Wrapper (Instances, LKE, Firewalls, Events, NodeBalancers)
+    ====================================================================
+
+    Linode API v4 を叩くための kernel 内 FastAPI エンドポイント群。
+    Token は linode_account.resolve_linode_token から取得
+    (保管庫経由または env fallback)。 Cloudflare 実装 (cloudflare_ops.py)
+    と対称。
+
+    公開 endpoint (prefix=/core/linode):
+
+      Instances (仮想計算機):
+        POST /instances/list        - 一覧
+        POST /instances/get         - 詳細
+        POST /instances/create      - 作成
+        POST /instances/delete      - 削除 (冪等)
+        POST /instances/boot        - 起動
+        POST /instances/shutdown    - 停止
+        POST /instances/reboot      - 再起動
+        POST /instances/rebuild     - 再構築 (image 差し替え)
+        POST /instances/stats       - 実測値 (CPU / IO / NIC)
+        POST /instances/configs/list - 設定プロファイル一覧
+        POST /instances/disks/list   - ディスク一覧
+
+      LKE (管理 Kubernetes):
+        POST /lke/clusters/list        - 一覧
+        POST /lke/clusters/get         - 詳細
+        POST /lke/clusters/create      - 作成
+        POST /lke/clusters/update      - 更新
+        POST /lke/clusters/delete      - 削除 (冪等)
+        POST /lke/clusters/kubeconfig  - kubeconfig (base64)
+        POST /lke/clusters/recycle     - 全ノード入れ替え
+        POST /lke/clusters/versions    - 対応 k8s 版一覧
+        POST /lke/pools/list           - ノードプール一覧
+        POST /lke/pools/get            - ノードプール詳細
+        POST /lke/pools/create         - ノードプール追加
+        POST /lke/pools/update         - ノードプール更新
+        POST /lke/pools/delete         - ノードプール削除 (冪等)
+        POST /lke/pools/recycle        - ノードプール入れ替え
+        POST /lke/nodes/delete         - ノード削除 (冪等)
+        POST /lke/nodes/recycle        - ノード入れ替え
+
+      Firewalls (入口制御):
+        POST /firewalls/list           - 一覧
+        POST /firewalls/get            - 詳細
+        POST /firewalls/create         - 作成
+        POST /firewalls/update         - 更新
+        POST /firewalls/delete         - 削除 (冪等)
+        POST /firewalls/rules/get      - 規則一覧
+        POST /firewalls/rules/update   - 規則まるごと差し替え
+        POST /firewalls/devices/list   - 紐づけ機器一覧
+        POST /firewalls/devices/add    - 機器を紐づける
+        POST /firewalls/devices/remove - 紐づけ解除 (冪等)
+
+      Events (監査ログ):
+        POST /events/list              - 一覧 (直近順、 ページ送り)
+        POST /events/get               - 詳細
+
+      NodeBalancers (負荷分散装置):
+        POST /nodebalancers/list       - 一覧
+        POST /nodebalancers/get        - 詳細
+        POST /nodebalancers/delete     - 削除 (冪等)
+
+      その他補助 (読み取りのみ):
+        POST /volumes/list             - 仮想ディスク一覧
+        POST /domains/list             - DNS ゾーン一覧
+        POST /images/list              - Image 一覧
+        POST /regions/list             - 配置先地域一覧
+        POST /types/list               - インスタンス種別 (プラン) 一覧
+        POST /account/get              - アカウント情報
+        POST /account/invoices         - 請求書一覧
+    """
+
+    from __future__ import annotations
+
+    import logging
+    from typing import Any, Dict, List, Optional
+
+    import requests
+    from fastapi import APIRouter, HTTPException
+
+    from linode_account import (
+        LinodeCredentials,
+        resolve_linode_token,
+    )
+
+    logger = logging.getLogger(__name__)
+
+    router = APIRouter(prefix="/core/linode", tags=["linode"])
+
+
+    # ==================================================================
+    # ヘルパー
+    # ==================================================================
+
+    def _get_creds(account_id: str = "") -> LinodeCredentials:
+        try:
+            return resolve_linode_token(account_id=account_id)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+
+
+    def _linode_request(
+        method: str,
+        path: str,
+        account_id: str = "",
+        body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: int = 30,
+    ) -> Any:
+        """Linode API v4 を叩いて JSON を返す。 失敗時は HTTPException。
+
+        Linode API は 2xx で JSON body、 204 では空 body、 400 系で JSON の
+        errors 配列を返す。
+        """
+        creds = _get_creds(account_id)
+        url = f"{creds.base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {creds.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        try:
+            resp = requests.request(
+                method, url, headers=headers, json=body,
+                params=params, timeout=timeout,
+            )
+        except Exception as e:
+            raise HTTPException(
+                status_code=502, detail=f"Linode API connect: {e}"
+            )
+        if resp.status_code >= 400:
+            detail = (
+                f"Linode API {method} {path} -> {resp.status_code}: "
+                f"{resp.text[:600]}"
+            )
+            logger.warning(detail)
+            raise HTTPException(status_code=resp.status_code, detail=detail)
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        try:
+            return resp.json()
+        except Exception as e:
+            raise HTTPException(
+                status_code=502, detail=f"Linode API JSON decode: {e}"
+            )
+
+
+    def _page_params(request: dict) -> Dict[str, Any]:
+        params: Dict[str, Any] = {}
+        if request.get("page"):
+            params["page"] = int(request["page"])
+        if request.get("page_size"):
+            params["page_size"] = int(request["page_size"])
+        return params
+
+
+    # ==================================================================
+    # Instances (仮想計算機)
+    # ==================================================================
+
+    @router.post("/instances/list")
+    async def linode_instances_list(request: dict):
+        """インスタンス一覧。
+
+        Body:
+          page, page_size (任意)
+          account_id (任意)
+        """
+        account_id = request.get("account_id") or ""
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/linode/instances",
+            account_id=account_id, params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/instances/get")
+    async def linode_instances_get(request: dict):
+        """インスタンス詳細。 Body: linode_id (必須), account_id (任意)。"""
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        data = _linode_request(
+            "GET", f"/linode/instances/{int(linode_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "instance": data}
+
+
+    @router.post("/instances/create")
+    async def linode_instances_create(request: dict):
+        """インスタンス作成。
+
+        Body (必須):
+          region        (例: "ap-northeast")
+          type          (例: "g6-nanode-1")
+          image         (例: "linode/ubuntu24.04") か stackscript_id 指定
+        Body (任意):
+          label, root_pass, authorized_keys (list[str]),
+          authorized_users (list[str]), tags (list[str]),
+          backups_enabled (bool), private_ip (bool), swap_size (int),
+          booted (bool), firewall_id (int), stackscript_id (int),
+          stackscript_data (dict), interfaces (list[dict]),
+          placement_group (dict), metadata (dict), disk_encryption (str),
+          account_id (任意)
+        """
+        for k in ("region", "type"):
+            if not request.get(k):
+                raise HTTPException(
+                    status_code=400, detail=f"{k} is required"
+                )
+        if not request.get("image") and not request.get("stackscript_id"):
+            raise HTTPException(
+                status_code=400,
+                detail="either image or stackscript_id is required",
+            )
+        body: Dict[str, Any] = {}
+        passthrough = (
+            "region", "type", "image", "label", "root_pass",
+            "authorized_keys", "authorized_users", "tags",
+            "backups_enabled", "private_ip", "swap_size", "booted",
+            "firewall_id", "stackscript_id", "stackscript_data",
+            "interfaces", "placement_group", "metadata",
+            "disk_encryption", "group",
+        )
+        for k in passthrough:
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        data = _linode_request(
+            "POST", "/linode/instances",
+            account_id=request.get("account_id") or "",
+            body=body, timeout=60,
+        )
+        return {"ok": True, "instance": data}
+
+
+    @router.post("/instances/delete")
+    async def linode_instances_delete(request: dict):
+        """インスタンス削除 (冪等、 404 は 200 扱い)。 Body: linode_id (必須)。"""
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        try:
+            _linode_request(
+                "DELETE", f"/linode/instances/{int(linode_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": int(linode_id)}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    def _instance_power(action: str, request: dict) -> Dict[str, Any]:
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        body: Dict[str, Any] = {}
+        if action == "boot" and request.get("config_id"):
+            body["config_id"] = int(request["config_id"])
+        if action == "reboot" and request.get("config_id"):
+            body["config_id"] = int(request["config_id"])
+        _linode_request(
+            "POST", f"/linode/instances/{int(linode_id)}/{action}",
+            account_id=request.get("account_id") or "",
+            body=body or None,
+        )
+        return {"ok": True, "id": int(linode_id), "action": action}
+
+
+    @router.post("/instances/boot")
+    async def linode_instances_boot(request: dict):
+        """インスタンス起動。 Body: linode_id (必須), config_id (任意)。"""
+        return _instance_power("boot", request)
+
+
+    @router.post("/instances/shutdown")
+    async def linode_instances_shutdown(request: dict):
+        """インスタンス停止。 Body: linode_id (必須)。"""
+        return _instance_power("shutdown", request)
+
+
+    @router.post("/instances/reboot")
+    async def linode_instances_reboot(request: dict):
+        """インスタンス再起動。 Body: linode_id (必須), config_id (任意)。"""
+        return _instance_power("reboot", request)
+
+
+    @router.post("/instances/rebuild")
+    async def linode_instances_rebuild(request: dict):
+        """インスタンス再構築 (ディスク全消し + image 入れ直し、 ID は保持)。
+
+        Body:
+          linode_id (必須)
+          image (必須)
+          root_pass (任意、 省略時は Linode が生成)
+          authorized_keys, authorized_users, stackscript_id,
+          stackscript_data, booted, disk_encryption, metadata (任意)
+        """
+        linode_id = request.get("linode_id")
+        image = request.get("image") or ""
+        if not linode_id or not image:
+            raise HTTPException(
+                status_code=400, detail="linode_id and image are required"
+            )
+        body: Dict[str, Any] = {"image": image}
+        for k in (
+            "root_pass", "authorized_keys", "authorized_users",
+            "stackscript_id", "stackscript_data", "booted",
+            "disk_encryption", "metadata",
+        ):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        data = _linode_request(
+            "POST", f"/linode/instances/{int(linode_id)}/rebuild",
+            account_id=request.get("account_id") or "",
+            body=body, timeout=60,
+        )
+        return {"ok": True, "instance": data}
+
+
+    @router.post("/instances/stats")
+    async def linode_instances_stats(request: dict):
+        """インスタンスの実測値 (CPU / 帯域 / IO) を直近 24 時間ぶん返す。
+
+        Body:
+          linode_id (必須)
+          year, month (任意、 両方指定すると過去月分を取る)
+        """
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        base = f"/linode/instances/{int(linode_id)}/stats"
+        year = request.get("year")
+        month = request.get("month")
+        if year and month:
+            path = f"{base}/{int(year)}/{int(month)}"
+        else:
+            path = base
+        data = _linode_request(
+            "GET", path,
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "stats": data}
+
+
+    @router.post("/instances/configs/list")
+    async def linode_instances_configs_list(request: dict):
+        """インスタンスの設定プロファイル (config) 一覧。 Body: linode_id (必須)。"""
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", f"/linode/instances/{int(linode_id)}/configs",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/instances/disks/list")
+    async def linode_instances_disks_list(request: dict):
+        """インスタンスのディスク一覧。 Body: linode_id (必須)。"""
+        linode_id = request.get("linode_id")
+        if not linode_id:
+            raise HTTPException(status_code=400, detail="linode_id is required")
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", f"/linode/instances/{int(linode_id)}/disks",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    # ==================================================================
+    # LKE (管理 Kubernetes)
+    # ==================================================================
+
+    @router.post("/lke/clusters/list")
+    async def linode_lke_clusters_list(request: dict):
+        """LKE クラスター一覧。"""
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/lke/clusters",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/lke/clusters/get")
+    async def linode_lke_clusters_get(request: dict):
+        """LKE クラスター詳細。 Body: cluster_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        data = _linode_request(
+            "GET", f"/lke/clusters/{int(cluster_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "cluster": data}
+
+
+    @router.post("/lke/clusters/create")
+    async def linode_lke_clusters_create(request: dict):
+        """LKE クラスター作成。
+
+        Body (必須):
+          label, region, k8s_version (例 "1.31")
+          node_pools  (list[dict]、 各 {"type", "count", 任意で "tags",
+                       "autoscaler", "labels", "taints", "disk_encryption"})
+        Body (任意):
+          control_plane (dict、 例 {"high_availability": true}),
+          tags (list[str]), apl_enabled (bool), stack_type (str),
+          account_id
+        """
+        for k in ("label", "region", "k8s_version", "node_pools"):
+            if not request.get(k):
+                raise HTTPException(
+                    status_code=400, detail=f"{k} is required"
+                )
+        body: Dict[str, Any] = {
+            "label": request["label"],
+            "region": request["region"],
+            "k8s_version": str(request["k8s_version"]),
+            "node_pools": request["node_pools"],
+        }
+        for k in ("control_plane", "tags", "apl_enabled", "stack_type"):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        data = _linode_request(
+            "POST", "/lke/clusters",
+            account_id=request.get("account_id") or "",
+            body=body, timeout=60,
+        )
+        return {"ok": True, "cluster": data}
+
+
+    @router.post("/lke/clusters/update")
+    async def linode_lke_clusters_update(request: dict):
+        """LKE クラスター更新。 Body: cluster_id (必須), label / k8s_version /
+        tags / control_plane (任意)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        body: Dict[str, Any] = {}
+        for k in ("label", "k8s_version", "tags", "control_plane"):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        if not body:
+            raise HTTPException(
+                status_code=400, detail="no updatable fields given"
+            )
+        data = _linode_request(
+            "PUT", f"/lke/clusters/{int(cluster_id)}",
+            account_id=request.get("account_id") or "",
+            body=body,
+        )
+        return {"ok": True, "cluster": data}
+
+
+    @router.post("/lke/clusters/delete")
+    async def linode_lke_clusters_delete(request: dict):
+        """LKE クラスター削除 (冪等)。 Body: cluster_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        try:
+            _linode_request(
+                "DELETE", f"/lke/clusters/{int(cluster_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": int(cluster_id)}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    @router.post("/lke/clusters/kubeconfig")
+    async def linode_lke_clusters_kubeconfig(request: dict):
+        """kubeconfig を base64 文字列で返す。 Body: cluster_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        data = _linode_request(
+            "GET", f"/lke/clusters/{int(cluster_id)}/kubeconfig",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "kubeconfig_b64": data.get("kubeconfig") or ""}
+
+
+    @router.post("/lke/clusters/recycle")
+    async def linode_lke_clusters_recycle(request: dict):
+        """LKE クラスター内の全ノードを順次入れ替える。 Body: cluster_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        _linode_request(
+            "POST", f"/lke/clusters/{int(cluster_id)}/recycle",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "id": int(cluster_id), "action": "recycle"}
+
+
+    @router.post("/lke/clusters/versions")
+    async def linode_lke_clusters_versions(request: dict):
+        """LKE が対応している Kubernetes バージョン一覧。"""
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/lke/versions",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/lke/pools/list")
+    async def linode_lke_pools_list(request: dict):
+        """ノードプール一覧。 Body: cluster_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        if not cluster_id:
+            raise HTTPException(status_code=400, detail="cluster_id is required")
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", f"/lke/clusters/{int(cluster_id)}/pools",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/lke/pools/get")
+    async def linode_lke_pools_get(request: dict):
+        """ノードプール詳細。 Body: cluster_id, pool_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        pool_id = request.get("pool_id")
+        if not cluster_id or not pool_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and pool_id are required",
+            )
+        data = _linode_request(
+            "GET", f"/lke/clusters/{int(cluster_id)}/pools/{int(pool_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "pool": data}
+
+
+    @router.post("/lke/pools/create")
+    async def linode_lke_pools_create(request: dict):
+        """ノードプール追加。
+
+        Body (必須):
+          cluster_id, type (プラン), count (int)
+        Body (任意):
+          tags (list[str]), labels (dict), taints (list[dict]),
+          autoscaler (dict、 例 {"enabled": true, "min": 1, "max": 5}),
+          disk_encryption (str), account_id
+        """
+        cluster_id = request.get("cluster_id")
+        type_ = request.get("type")
+        count = request.get("count")
+        if not cluster_id or not type_ or count is None:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id, type, count are required",
+            )
+        body: Dict[str, Any] = {"type": type_, "count": int(count)}
+        for k in (
+            "tags", "labels", "taints", "autoscaler", "disk_encryption",
+        ):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        data = _linode_request(
+            "POST", f"/lke/clusters/{int(cluster_id)}/pools",
+            account_id=request.get("account_id") or "",
+            body=body, timeout=60,
+        )
+        return {"ok": True, "pool": data}
+
+
+    @router.post("/lke/pools/update")
+    async def linode_lke_pools_update(request: dict):
+        """ノードプール更新。 Body: cluster_id, pool_id (必須)、
+        count / autoscaler / tags / labels / taints (任意)。"""
+        cluster_id = request.get("cluster_id")
+        pool_id = request.get("pool_id")
+        if not cluster_id or not pool_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and pool_id are required",
+            )
+        body: Dict[str, Any] = {}
+        for k in ("count", "autoscaler", "tags", "labels", "taints"):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        if not body:
+            raise HTTPException(
+                status_code=400, detail="no updatable fields given"
+            )
+        data = _linode_request(
+            "PUT", f"/lke/clusters/{int(cluster_id)}/pools/{int(pool_id)}",
+            account_id=request.get("account_id") or "",
+            body=body,
+        )
+        return {"ok": True, "pool": data}
+
+
+    @router.post("/lke/pools/delete")
+    async def linode_lke_pools_delete(request: dict):
+        """ノードプール削除 (冪等)。 Body: cluster_id, pool_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        pool_id = request.get("pool_id")
+        if not cluster_id or not pool_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and pool_id are required",
+            )
+        try:
+            _linode_request(
+                "DELETE",
+                f"/lke/clusters/{int(cluster_id)}/pools/{int(pool_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {
+                "ok": True, "deleted": True, "id": int(pool_id),
+            }
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    @router.post("/lke/pools/recycle")
+    async def linode_lke_pools_recycle(request: dict):
+        """ノードプールの全ノードを順次入れ替える。 Body: cluster_id, pool_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        pool_id = request.get("pool_id")
+        if not cluster_id or not pool_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and pool_id are required",
+            )
+        _linode_request(
+            "POST",
+            f"/lke/clusters/{int(cluster_id)}/pools/{int(pool_id)}/recycle",
+            account_id=request.get("account_id") or "",
+        )
+        return {
+            "ok": True, "id": int(pool_id), "action": "recycle",
+        }
+
+
+    @router.post("/lke/nodes/delete")
+    async def linode_lke_nodes_delete(request: dict):
+        """ノード削除 (冪等)。 Body: cluster_id (必須), node_id (必須、 文字列)。"""
+        cluster_id = request.get("cluster_id")
+        node_id = request.get("node_id")
+        if not cluster_id or not node_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and node_id are required",
+            )
+        try:
+            _linode_request(
+                "DELETE",
+                f"/lke/clusters/{int(cluster_id)}/nodes/{node_id}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": node_id}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    @router.post("/lke/nodes/recycle")
+    async def linode_lke_nodes_recycle(request: dict):
+        """ノード 1 台を入れ替える。 Body: cluster_id, node_id (必須)。"""
+        cluster_id = request.get("cluster_id")
+        node_id = request.get("node_id")
+        if not cluster_id or not node_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cluster_id and node_id are required",
+            )
+        _linode_request(
+            "POST",
+            f"/lke/clusters/{int(cluster_id)}/nodes/{node_id}/recycle",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "id": node_id, "action": "recycle"}
+
+
+    # ==================================================================
+    # Firewalls (入口制御)
+    # ==================================================================
+
+    @router.post("/firewalls/list")
+    async def linode_firewalls_list(request: dict):
+        """ファイアウォール一覧。"""
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/networking/firewalls",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/firewalls/get")
+    async def linode_firewalls_get(request: dict):
+        """ファイアウォール詳細。 Body: firewall_id (必須)。"""
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        data = _linode_request(
+            "GET", f"/networking/firewalls/{int(firewall_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "firewall": data}
+
+
+    @router.post("/firewalls/create")
+    async def linode_firewalls_create(request: dict):
+        """ファイアウォール作成。
+
+        Body (必須):
+          label
+          rules  (dict、 例 {"inbound": [...], "outbound": [...],
+                   "inbound_policy": "DROP", "outbound_policy": "ACCEPT"})
+        Body (任意):
+          tags (list[str]), devices (dict、 作成と同時の紐づけ),
+          status (str、 "enabled"/"disabled"), account_id
+        """
+        label = request.get("label")
+        rules = request.get("rules")
+        if not label or not rules:
+            raise HTTPException(
+                status_code=400,
+                detail="label and rules are required",
+            )
+        body: Dict[str, Any] = {"label": label, "rules": rules}
+        for k in ("tags", "devices", "status"):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        data = _linode_request(
+            "POST", "/networking/firewalls",
+            account_id=request.get("account_id") or "",
+            body=body, timeout=60,
+        )
+        return {"ok": True, "firewall": data}
+
+
+    @router.post("/firewalls/update")
+    async def linode_firewalls_update(request: dict):
+        """ファイアウォール更新 (label / tags / status)。 Body: firewall_id (必須)。
+
+        規則の差し替えは /firewalls/rules/update を使う。
+        """
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        body: Dict[str, Any] = {}
+        for k in ("label", "tags", "status"):
+            if k in request and request[k] is not None:
+                body[k] = request[k]
+        if not body:
+            raise HTTPException(
+                status_code=400, detail="no updatable fields given"
+            )
+        data = _linode_request(
+            "PUT", f"/networking/firewalls/{int(firewall_id)}",
+            account_id=request.get("account_id") or "",
+            body=body,
+        )
+        return {"ok": True, "firewall": data}
+
+
+    @router.post("/firewalls/delete")
+    async def linode_firewalls_delete(request: dict):
+        """ファイアウォール削除 (冪等)。 Body: firewall_id (必須)。"""
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        try:
+            _linode_request(
+                "DELETE", f"/networking/firewalls/{int(firewall_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": int(firewall_id)}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    @router.post("/firewalls/rules/get")
+    async def linode_firewalls_rules_get(request: dict):
+        """規則一覧。 Body: firewall_id (必須)。"""
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        data = _linode_request(
+            "GET", f"/networking/firewalls/{int(firewall_id)}/rules",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "rules": data}
+
+
+    @router.post("/firewalls/rules/update")
+    async def linode_firewalls_rules_update(request: dict):
+        """規則をまるごと差し替える。
+
+        Body:
+          firewall_id (必須)
+          inbound (list[dict]、 任意)
+          outbound (list[dict]、 任意)
+          inbound_policy ("ACCEPT" or "DROP"、 必須)
+          outbound_policy ("ACCEPT" or "DROP"、 必須)
+
+        各 rule の形:
+          {"action": "ACCEPT"|"DROP",
+           "protocol": "TCP"|"UDP"|"ICMP"|"IPENCAP",
+           "ports": "22,80,443",
+           "addresses": {"ipv4": ["0.0.0.0/0"], "ipv6": ["::/0"]},
+           "label": "ssh", "description": "..."}
+        """
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        for k in ("inbound_policy", "outbound_policy"):
+            if not request.get(k):
+                raise HTTPException(
+                    status_code=400, detail=f"{k} is required"
+                )
+        body: Dict[str, Any] = {
+            "inbound_policy": request["inbound_policy"],
+            "outbound_policy": request["outbound_policy"],
+            "inbound": request.get("inbound") or [],
+            "outbound": request.get("outbound") or [],
+        }
+        data = _linode_request(
+            "PUT", f"/networking/firewalls/{int(firewall_id)}/rules",
+            account_id=request.get("account_id") or "",
+            body=body,
+        )
+        return {"ok": True, "rules": data}
+
+
+    @router.post("/firewalls/devices/list")
+    async def linode_firewalls_devices_list(request: dict):
+        """紐づけ機器一覧。 Body: firewall_id (必須)。"""
+        firewall_id = request.get("firewall_id")
+        if not firewall_id:
+            raise HTTPException(status_code=400, detail="firewall_id is required")
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", f"/networking/firewalls/{int(firewall_id)}/devices",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/firewalls/devices/add")
+    async def linode_firewalls_devices_add(request: dict):
+        """ファイアウォールに機器を紐づける。
+
+        Body:
+          firewall_id (必須)
+          entity_id (必須、 対象の id)
+          entity_type (必須、 "linode" / "nodebalancer" / "interface")
+          account_id (任意)
+        """
+        firewall_id = request.get("firewall_id")
+        entity_id = request.get("entity_id")
+        entity_type = request.get("entity_type")
+        if not firewall_id or not entity_id or not entity_type:
+            raise HTTPException(
+                status_code=400,
+                detail="firewall_id, entity_id, entity_type are required",
+            )
+        body = {"id": int(entity_id), "type": entity_type}
+        data = _linode_request(
+            "POST", f"/networking/firewalls/{int(firewall_id)}/devices",
+            account_id=request.get("account_id") or "",
+            body=body,
+        )
+        return {"ok": True, "device": data}
+
+
+    @router.post("/firewalls/devices/remove")
+    async def linode_firewalls_devices_remove(request: dict):
+        """ファイアウォール紐づけ解除 (冪等)。 Body: firewall_id, device_id (必須)。"""
+        firewall_id = request.get("firewall_id")
+        device_id = request.get("device_id")
+        if not firewall_id or not device_id:
+            raise HTTPException(
+                status_code=400,
+                detail="firewall_id and device_id are required",
+            )
+        try:
+            _linode_request(
+                "DELETE",
+                f"/networking/firewalls/{int(firewall_id)}"
+                f"/devices/{int(device_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": int(device_id)}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    # ==================================================================
+    # Events (監査ログ)
+    # ==================================================================
+
+    @router.post("/events/list")
+    async def linode_events_list(request: dict):
+        """Linode アカウントの監査イベント一覧 (直近順)。 Body: page / page_size (任意)。"""
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/account/events",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/events/get")
+    async def linode_events_get(request: dict):
+        """特定イベントの詳細。 Body: event_id (必須)。"""
+        event_id = request.get("event_id")
+        if not event_id:
+            raise HTTPException(status_code=400, detail="event_id is required")
+        data = _linode_request(
+            "GET", f"/account/events/{int(event_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "event": data}
+
+
+    # ==================================================================
+    # NodeBalancers (負荷分散装置)
+    # ==================================================================
+
+    @router.post("/nodebalancers/list")
+    async def linode_nodebalancers_list(request: dict):
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", "/nodebalancers",
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/nodebalancers/get")
+    async def linode_nodebalancers_get(request: dict):
+        nb_id = request.get("nodebalancer_id")
+        if not nb_id:
+            raise HTTPException(
+                status_code=400, detail="nodebalancer_id is required"
+            )
+        data = _linode_request(
+            "GET", f"/nodebalancers/{int(nb_id)}",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "nodebalancer": data}
+
+
+    @router.post("/nodebalancers/delete")
+    async def linode_nodebalancers_delete(request: dict):
+        nb_id = request.get("nodebalancer_id")
+        if not nb_id:
+            raise HTTPException(
+                status_code=400, detail="nodebalancer_id is required"
+            )
+        try:
+            _linode_request(
+                "DELETE", f"/nodebalancers/{int(nb_id)}",
+                account_id=request.get("account_id") or "",
+            )
+            return {"ok": True, "deleted": True, "id": int(nb_id)}
+        except HTTPException as e:
+            if e.status_code == 404:
+                return {"ok": True, "deleted": False, "note": "already absent"}
+            raise
+
+
+    # ==================================================================
+    # 読み取り補助: volumes / domains / images / regions / types / account
+    # ==================================================================
+
+    def _simple_list(path: str, request: dict):
+        params = _page_params(request)
+        data = _linode_request(
+            "GET", path,
+            account_id=request.get("account_id") or "",
+            params=params,
+        )
+        return {
+            "ok": True,
+            "data": data.get("data") or [],
+            "page": data.get("page"),
+            "pages": data.get("pages"),
+            "results": data.get("results"),
+        }
+
+
+    @router.post("/volumes/list")
+    async def linode_volumes_list(request: dict):
+        return _simple_list("/volumes", request)
+
+
+    @router.post("/domains/list")
+    async def linode_domains_list(request: dict):
+        return _simple_list("/domains", request)
+
+
+    @router.post("/images/list")
+    async def linode_images_list(request: dict):
+        return _simple_list("/images", request)
+
+
+    @router.post("/regions/list")
+    async def linode_regions_list(request: dict):
+        return _simple_list("/regions", request)
+
+
+    @router.post("/types/list")
+    async def linode_types_list(request: dict):
+        return _simple_list("/linode/types", request)
+
+
+    @router.post("/account/get")
+    async def linode_account_get(request: dict):
+        data = _linode_request(
+            "GET", "/account",
+            account_id=request.get("account_id") or "",
+        )
+        return {"ok": True, "account": data}
+
+
+    @router.post("/account/invoices")
+    async def linode_account_invoices(request: dict):
+        return _simple_list("/account/invoices", request)

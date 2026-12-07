@@ -1,0 +1,227 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-company1
+  namespace: mcp
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: mcp-company1
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: mcp-company1
+        # Pod template hash に annotations は含まれないので、 restarted-at を
+        # 書き換えても rolling update は起きない (2026-08-22 実測、
+        # system_lookup(topic="deployment_rolling_restart_trigger"))。
+        # ConfigMap mcp-hub-tools を拾い直させるときは、 この label を変える。
+        tools-rev: "20261130-task-tools-v5-norevive"
+      namespace: mcp
+      annotations:
+        restarted-at: "2026-12-03T00:40:00Z"
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: rag-type
+                    operator: In
+                    values:
+                      - milvus
+      containers:
+        - env:
+            # 知識ベースの保管先切り替え (2026-11-04) で書き換えた
+            # mcp_server.py / mcp-server-code.yaml の文言を効かせるために 1 回入れ替える。
+            # 
+            - name: RESTART_TOKEN
+              value: "2026-11-11T12:05:00Z"
+            - name: TENANT_NAME
+              value: company1
+            - name: RAG_BACKEND_URL
+              value: http://rag-backend-kernel.rag-company1.svc.cluster.local:8000
+            - name: KERNEL_URL
+              value: http://rag-backend-kernel.rag-company1.svc.cluster.local:8000
+            - name: MCP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: api-key
+                  name: mcp-api-key
+            - name: MCP_AUTH_ENABLED
+              value: 'true'
+            - name: KEYCLOAK_URL
+              value: https://keycloak.example.com
+            - name: KEYCLOAK_REALM
+              value: rag
+            - name: KEYCLOAK_CLIENT_ID
+              value: mcp-server
+            - name: KEYCLOAK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  key: client-secret
+                  name: keycloak-client-secret
+            - name: MCP_OAUTH_ENABLED
+              value: 'true'
+            - name: BOOTSTRAP_ADMINS
+              # Phase 1 user_acl ブートストラップ。 Keycloak realm に openspoke_admin
+              # role を作成して example-user に付与し、 JWT で確認できたら削除する。
+              value: 'example-user,service-account-mcp-server'
+            - name: KEYCLOAK_INTERNAL_URL
+              value: https://keycloak.example.com
+            - name: KNOWLEDGE_MIGRATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-migrate-token
+                  key: token
+                  optional: true
+            # Streamable HTTP (/mcp) の Host 検証と Valkey 再開層の接続先。
+            # VALKEY_HOST が未設定なら再開層は自動的に no-op に縮退する。
+            - name: MCP_PUBLIC_HOST
+              value: mcp1.example.com
+            - name: VALKEY_HOST
+              value: valkey.valkey.svc.cluster.local
+            - name: VALKEY_PORT
+              value: '6379'
+          #  latest をやめ、CI がビルドした日時とコミットのタグを指す。
+          #  imagePullPolicy が IfNotPresent なので、latest のままだと
+          #  ビルドし直してもノードに残っている層を使い続けて入れ替わらない。
+          #  また、何が動いているのかを後から追えない。
+          #  build.json に manifest_bump を書いていないので、この行が
+          #  自動で書き換わることはない。上げるときは人が書き換える。
+          image: registry.example.com/rag-mcp-server:20261102-205606-13c12c9
+          imagePullPolicy: IfNotPresent
+          name: mcp-server
+          ports:
+            - containerPort: 8000
+              name: 8000tcp
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            successThreshold: 1
+            tcpSocket:
+              port: 8000
+            timeoutSeconds: 1
+          resources:
+            limits:
+              cpu: 500m
+              memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            - mountPath: /app/mcp_server.py
+              name: code
+              subPath: mcp_server.py
+            - mountPath: /app/github_tools.py
+              name: github-tools
+              subPath: github_tools.py
+            - mountPath: /app/gitlab_tools.py
+              name: gitlab-tools
+              subPath: gitlab_tools.py
+            - mountPath: /app/cloudflare_tools.py
+              name: cloudflare-tools
+              subPath: cloudflare_tools.py
+            - mountPath: /app/linode_tools.py
+              name: linode-tools
+              subPath: linode_tools.py
+            - mountPath: /app/github_checkpoint.py
+              name: github-checkpoint
+              subPath: github_checkpoint.py
+            - mountPath: /app/github_outline.py
+              name: github-outline
+              subPath: github_outline.py
+            - mountPath: /app/hub_tools.py
+              name: hub-tools
+              subPath: hub_tools.py
+            - mountPath: /app/knowledge_migrate_tool.py
+              name: knowledge-migrate
+              subPath: knowledge_migrate_tool.py
+            - mountPath: /app/opensearch_migrate_tool.py
+              name: opensearch-migrate
+              subPath: opensearch_migrate_tool.py
+            - mountPath: /app/memgraph_migrate_tool.py
+              name: memgraph-migrate
+              subPath: memgraph_migrate_tool.py
+            - mountPath: /app/valkey_resume.py
+              name: valkey-resume
+              subPath: valkey_resume.py
+            - mountPath: /app/audit_tools.py
+              name: audit-tools
+              subPath: audit_tools.py
+            - mountPath: /app/task_tools.py
+              name: task-tools
+              subPath: task_tools.py
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - configMap:
+            defaultMode: 420
+            name: mcp-server-code
+          name: code
+        - configMap:
+            defaultMode: 420
+            name: mcp-github-tools
+          name: github-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-gitlab-tools
+          name: gitlab-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-cloudflare-tools
+          name: cloudflare-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-linode-tools
+          name: linode-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-github-checkpoint
+          name: github-checkpoint
+        - configMap:
+            defaultMode: 420
+            name: mcp-github-outline
+          name: github-outline
+        - configMap:
+            defaultMode: 420
+            name: mcp-hub-tools
+          name: hub-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-knowledge-migrate
+          name: knowledge-migrate
+        - configMap:
+            defaultMode: 420
+            name: mcp-opensearch-migrate
+          name: opensearch-migrate
+        - configMap:
+            defaultMode: 420
+            name: mcp-memgraph-migrate
+          name: memgraph-migrate
+        - configMap:
+            defaultMode: 420
+            name: mcp-valkey-resume
+          name: valkey-resume
+        - configMap:
+            defaultMode: 420
+            name: mcp-audit-tools
+          name: audit-tools
+        - configMap:
+            defaultMode: 420
+            name: mcp-task-tools
+          name: task-tools

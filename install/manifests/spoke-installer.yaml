@@ -1,0 +1,76 @@
+# スポークのインストーラーを動かすための ServiceAccount と権限。
+# install.sh の spoke の段が適用する。権限の中身と理由は
+# spoke/kubernetes/template/installer/bootstrap.yaml と同じ (そちらの説明を参照)。
+# 名前空間 openspoke-installer は install.sh の namespaces の段が作る。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spoke-installer
+  namespace: openspoke-installer
+  labels:
+    openspoke.jp/installed-by: spoke-installer
+imagePullSecrets:
+  - name: openspoke-registry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: spoke-installer
+  labels:
+    openspoke.jp/installed-by: spoke-installer
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch, create, patch, update]
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [rag-spoke]
+    verbs: [delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    resourceNames:
+      - rag-backend-kernel-observer-spoke
+      - mcp-spoke
+      - mcp-spoke-observer
+    verbs: [get, update, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    verbs: [escalate, bind]
+  - apiGroups: [""]
+    resources:
+      - configmaps
+      - secrets
+      - serviceaccounts
+      - services
+      - persistentvolumeclaims
+    verbs: [get, list, create, update, patch]
+  - apiGroups: [apps]
+    resources: [deployments, daemonsets]
+    verbs: [get, list, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: spoke-installer
+  labels:
+    openspoke.jp/installed-by: spoke-installer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: spoke-installer
+subjects:
+  - kind: ServiceAccount
+    name: spoke-installer
+    namespace: openspoke-installer

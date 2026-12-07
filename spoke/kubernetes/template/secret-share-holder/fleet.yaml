@@ -1,0 +1,33 @@
+#  secret-share-holder の bundle 設定。
+#
+#  rolloutStrategy.maxUnavailable: 1 により、 複数の対象クラスターに同時反映
+#  しない (1 クラスターずつ Ready になってから次に進む)。 これで、 PVC 切替で
+#  Pod が Recreate される瞬間でも、 もう片方の保管役と rag 前段の 2 つで
+#  k=2 を維持できる。
+#
+#  overlays でクラスターごとに別の NFS path (kubedata2 / kubedata3) の PV を注入する。
+#  Fleet の正しい構文は targetCustomizations[].yaml.overlays (直下の overlays:
+#  は無視される)。
+#
+#  defaultNamespace は意図的に書かない。 既存 bundle の Helm リリースが
+#  default namespace で記録されており、 ここで変えると adopt 不能になる。
+#  manifest 側で namespace: rag-spoke を明示しているので実リソースは rag-spoke。
+
+rolloutStrategy:
+  maxUnavailable: 1
+
+targetCustomizations:
+  - name: rke2
+    clusterSelector:
+      matchLabels:
+        cluster-name: rke2
+    yaml:
+      overlays:
+        - rke2
+  - name: rancher
+    clusterSelector:
+      matchLabels:
+        cluster-name: rancher
+    yaml:
+      overlays:
+        - rancher

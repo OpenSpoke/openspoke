@@ -1,0 +1,28 @@
+# mc-rust をソースから busybox イメージに焼くマルチステージビルド。
+#
+# rust:1-alpine で cargo build --release し、 生成された static ELF を
+# busybox:1.37 に COPY する。 mc は CronJob の sh -c '...' 経由で呼ばれる
+# ため、 shell + coreutils が要るので base は busybox。
+
+FROM rust:1-alpine AS build
+
+WORKDIR /src
+
+RUN apk add -U --no-cache musl-dev
+
+COPY Cargo.toml ./
+COPY src ./src
+RUN cargo build --release
+
+FROM busybox:1.37.0
+
+LABEL org.opencontainers.image.title="mc (Rust)" \
+      org.opencontainers.image.description="S3-compatible object storage CLI (Rust reimplementation)" \
+      org.opencontainers.image.source="https://github.com/OpenSpoke/openspoke"
+
+COPY --from=build /src/target/release/mc /usr/bin/mc
+
+# 旧 mcli 互換のため mcli というシンボリック名でも呼べるようにする。
+RUN ln -sf /usr/bin/mc /usr/bin/mcli
+
+ENTRYPOINT ["mc"]

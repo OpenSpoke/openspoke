@@ -1,0 +1,50 @@
+# ハブのクラスターにスポークを入れるインストーラーの Pod。install.sh の spoke の段が
+# __SPOKE_ID__ などを埋めて適用し、終わるまで待ってログを読む。
+# 認証情報 (トンネルのトークン、MCP の鍵など) は Secret spoke-installer-env から渡す。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spoke-installer
+  namespace: openspoke-installer
+  labels:
+    app: spoke-installer
+    openspoke.jp/installed-by: spoke-installer
+spec:
+  serviceAccountName: spoke-installer
+  restartPolicy: Never
+  activeDeadlineSeconds: 2400
+  imagePullSecrets:
+    - name: openspoke-registry
+  containers:
+    - name: installer
+      image: __REGISTRY__/openspoke-spoke-installer:__SPOKE_INSTALLER_TAG__
+      imagePullPolicy: IfNotPresent
+      envFrom:
+        - secretRef:
+            name: spoke-installer-env
+      env:
+        - name: SPOKE_ID
+          value: "__SPOKE_ID__"
+        - name: STORAGE_CLASS
+          value: "__STORAGE_CLASS__"
+        - name: GRANT_CLUSTER_ADMIN
+          value: "false"
+        - name: ALLOW_ADOPT
+          value: "false"
+        - name: DRY_RUN
+          value: "false"
+        # ハブと同じクラスターなので、tunnel-server の Service にクラスターの中で直接つなぐ
+        - name: TUNNEL_HUB_URL
+          value: "tunnel-server.mcp.svc.cluster.local:8080"
+        - name: TUNNEL_INSECURE
+          value: "true"
+        # カーネルは初回の起動で torch などを取り込むので長めに待つ
+        - name: READY_TIMEOUT
+          value: "1500"
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi

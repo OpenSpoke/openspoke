@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "pdf-converter",
+  "branch": "main",
+  "jobs": [
+    {
+      "name": "image",
+      "workdir": "hub/source/pdf-converter",
+      "dockerfile": "Dockerfile",
+      "image_push": "registry.example.com/pdf-converter",
+      "cpu": "4",
+      "memory": "8Gi"
+    }
+  ]
+}

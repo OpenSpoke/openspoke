@@ -1,0 +1,84 @@
+---
+#  他スポーククラスター向けの脆弱性検査テンプレート CronJob。
+#
+#  中身は vuln-scanner.yaml とほぼ同じだが、
+#  SCAN_TARGET_CLUSTER を ConfigMap vuln-scan-cluster-env から
+#  envFrom で受け取り、 scan.py は in-cluster ではなく kernel の
+#  /core/kubectl/execute 越しに対象クラスターの Pod を列挙する。
+#
+#  suspend: true なので schedule は飛ばない。 UI の
+#  「クラスター別検査 → 今すぐ実行」 が
+#  kubectl create job --from=cronjob/vuln-scanner-cluster
+#  で 1 回きりの Job を起こすためのテンプレートとして使う。
+#  schedule の値は使われないが、 必須項目なので妥当な cron 式を入れておく。
+#
+#  concurrencyPolicy: Forbid は suspend 下では効かないので、
+#  API 側で security ネームスペースに active な vuln-scan-* Job が
+#  いないことを確かめてから Job を作る。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vuln-scanner-cluster
+  namespace: security
+spec:
+  schedule: "0 0 1 1 *"
+  timeZone: Etc/UTC
+  suspend: true
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 604800
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app: vuln-scanner
+            scope: cluster
+        spec:
+          serviceAccountName: vuln-scanner
+          restartPolicy: Never
+          containers:
+            - name: scanner
+              image: registry.example.com/openspoke-vuln-scanner:0.1.0
+              command: ["python3", "/scripts/scan.py"]
+              envFrom:
+                - configMapRef:
+                    name: vuln-scan-cluster-env
+              env:
+                - name: CLUSTER_NAME
+                  value: "rag"
+                - name: KERNEL_URL
+                  value: "http://rag-backend-kernel.rag-company1.svc.cluster.local:8000"
+                - name: OPENSEARCH_URL
+                  value: "http://opensearch.opensearch.svc.cluster.local:9200"
+                - name: MINIO_ENDPOINT
+                  value: "minio.milvus.svc.cluster.local:9000"
+                - name: MINIO_ACCESS_KEY
+                  value: "minioadmin"
+                - name: MINIO_SECRET_KEY
+                  value: "minioadminpassword"
+                - name: MINIO_BUCKET
+                  value: "security-scans"
+                - name: TRIVY_VERSION
+                  value: "v0.72.0"
+                - name: TRIVY_IMAGE_DIGEST
+                  value: "sha256:75ebe8fe37097593f2f4e41a2096c3e9e3bdd2aa45c661f602d7ea6c5b27ed22"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: scripts
+              configMap:
+                name: vuln-scanner-script
+                defaultMode: 0755

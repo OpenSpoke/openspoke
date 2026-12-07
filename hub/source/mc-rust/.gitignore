@@ -1,0 +1,17 @@
+# Cargo build output
+/target
+
+# Backup files from cargo fmt / rustfmt
+**/*.rs.bk
+
+# OS 由来
+.DS_Store
+Thumbs.db
+
+# エディタ
+.idea/
+.vscode/
+
+# ローカル環境変数、 秘密情報
+.env
+.env.local

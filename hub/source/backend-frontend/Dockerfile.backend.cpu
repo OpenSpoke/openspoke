@@ -1,0 +1,78 @@
+FROM python:3.12-slim
+
+# システムパッケージ (現行 Dockerfile.backend と同じ)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    patchelf \
+    wget \
+    git \
+    build-essential \
+    tesseract-ocr \
+    tesseract-ocr-jpn \
+    poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# PyTorch を入れる前に setuptools<81 を先に pin する (setuptools 81+ は pkg_resources を削除)
+RUN pip install --no-cache-dir 'setuptools<81'
+
+# PyTorch CPU 版 (GPU 版の torch==2.6.0+xpu を CPU wheel に置換)
+RUN pip install --no-cache-dir \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://pypi.org/simple \
+    torch==2.6.0+cpu torchvision
+
+# init container Step 2 相当: アプリケーション依存パッケージ全部
+RUN pip install --no-cache-dir \
+    fastapi==0.104.1 \
+    uvicorn==0.24.0 \
+    pymilvus==2.4.15 \
+    marshmallow==3.20.0 \
+    environs==9.5.0 \
+    requests==2.31.0 \
+    pydantic==2.5.0 \
+    python-multipart==0.0.6 \
+    python-docx==1.1.0 \
+    openpyxl==3.1.2 \
+    python-pptx==0.6.23 \
+    neo4j==5.15.0 \
+    beautifulsoup4==4.12.2 \
+    lxml==4.9.3 \
+    google-auth==2.23.4 \
+    google-auth-oauthlib==1.1.0 \
+    google-api-python-client==2.108.0 \
+    pypdf==3.17.4 \
+    anthropic>=0.45.0 \
+    redis==5.0.0 \
+    kubernetes==31.0.0 \
+    pdfplumber==0.11.4 \
+    pytesseract==0.3.10 \
+    pdf2image==1.17.0
+
+# sentence-transformers を deps 無しで先に入れる (torch を上書きされないよう)
+RUN pip install --no-cache-dir --no-deps sentence-transformers
+
+# sentence-transformers の依存関係
+RUN pip install --no-cache-dir \
+    transformers \
+    tqdm \
+    huggingface-hub \
+    tokenizers \
+    scikit-learn \
+    scipy \
+    numpy \
+    pillow
+
+# reranker + embedding モデルを image に焼き込む (PVC 不要化)
+ENV HF_HOME=/model-cache
+ENV TRANSFORMERS_CACHE=/model-cache
+RUN mkdir -p /model-cache && \
+    python3 -c "\
+from sentence_transformers import CrossEncoder, SentenceTransformer; \
+CrossEncoder('BAAI/bge-reranker-base'); \
+SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'); \
+print('Models baked into image')"
+
+WORKDIR /app
+
+# 起動コマンドは Deployment で上書き
+CMD ["python3"]

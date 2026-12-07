@@ -1,0 +1,743 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-cloudflare-tools
+  namespace: mcp
+data:
+  cloudflare_tools.py: |
+    """
+    Cloudflare 関連 MCP ツール (分離モジュール、 GitLab と対称)。
+
+    mcp_server.py から register_cloudflare_tools(mcp, ensure_kernel_url) を
+    呼ぶことでツールが登録される。 mcp インスタンスと kernel URL 取得関数を
+    引数で受け取り、 mcp_server.py 側のグローバルに依存しない。
+
+    kernel 側の /core/cloudflare/* エンドポイント (cloudflare_ops.py) を
+    薄く wrap する。 Cloudflare API Token は kernel 側の
+    cloudflare_account.resolve_cloudflare_token が保管庫 (git_credentials
+    index の doc_id=`org:cloudflare:<account_id>`) から解決する。
+
+    httpx クライアントはモジュールグローバルにせず毎回 async with で
+    生成する (gitlab_tools.py と同規約)。
+
+    typing.Dict / List / Optional は使わない。 builtin dict / list / "X | None"
+    を使う。
+    """
+
+    import httpx as _httpx
+
+
+    def register_cloudflare_tools(mcp, ensure_kernel_url):
+        """Cloudflare 系ツールを mcp に登録する (20 tool)。
+
+        Args:
+            mcp: FastMCP インスタンス
+            ensure_kernel_url: () -> str。 KERNEL_URL を検証して返す関数
+
+        登録される tool:
+          Zones (1):     cloudflare_zones_list
+          DNS (4):       cloudflare_dns_list / create / update / delete
+          Tunnels (1):   cloudflare_tunnels_list
+          Routes (3):    cloudflare_routes_list / add / delete
+          Access Apps (5):      cloudflare_access_apps_list / get / create /
+                                update / delete
+          Access Policies (3):  cloudflare_access_policies_list / create /
+                                delete
+          Device Enrollment (3): cloudflare_device_enrollment_list / create /
+                                 delete
+
+        全ツールとも account_id は省略可。 省略時は kernel 側で保管庫から
+        解決 (単一アカウント運用なら account_id="" で良い)。
+        """
+
+        # ==============================================================
+        # 内部ヘルパ: kernel 経由の POST wrapper
+        # ==============================================================
+        async def _cf_post(path, body, timeout=60.0):
+            """kernel の /core/cloudflare{path} に POST する薄い wrapper。"""
+            kernel = ensure_kernel_url()
+            async with _httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(
+                    kernel + "/core/cloudflare" + path, json=body or {}
+                )
+            r.raise_for_status()
+            return r.json()
+
+        def _err(e):
+            if isinstance(e, _httpx.HTTPStatusError):
+                try:
+                    body = e.response.json()
+                    detail = body.get("detail") or body.get("error") or str(body)
+                except Exception:
+                    detail = e.response.text[:300]
+                return "エラー (HTTP " + str(e.response.status_code) + "): " + str(detail)
+            return "エラー: " + type(e).__name__ + ": " + str(e)
+
+        def _fmt_items(label, items, show_keys):
+            """[{key1:v, key2:v, ...}, ...] を人間が読める形式に整形。"""
+            if not items:
+                return label + ": 0 件"
+            lines = [label + ": " + str(len(items)) + " 件", ""]
+            for i, it in enumerate(items):
+                lines.append("[" + str(i + 1) + "]")
+                for k in show_keys:
+                    if k in it:
+                        v = it[k]
+                        if isinstance(v, (dict, list)):
+                            v = str(v)[:200]
+                        lines.append("  " + k + ": " + str(v))
+                lines.append("")
+            return "\n".join(lines).rstrip()
+
+        # ==============================================================
+        # Zones (1)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_zones_list(
+            account_id: str = "",
+            name: str = "",
+            per_page: int = 50,
+            page: int = 1,
+        ) -> str:
+            """Cloudflare アカウント内の Zone (DNS ゾーン) 一覧を返す。
+            zone_id を調べるのに使う。
+
+            Args:
+              account_id: Cloudflare アカウント ID (省略時は保管庫既定)
+              name: zone 名の完全一致フィルタ (省略可)
+              per_page: 1-50
+              page: 1 始まり
+            """
+            try:
+                body = {
+                    "account_id": account_id,
+                    "per_page": per_page,
+                    "page": page,
+                }
+                if name:
+                    body["name"] = name
+                d = await _cf_post("/zones/list", body, timeout=30.0)
+                return _fmt_items("zones", d.get("zones", []),
+                                  ["id", "name", "status", "account"])
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # DNS Records (4)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_dns_list(
+            zone_id: str,
+            type: str = "",
+            name_contains: str = "",
+            per_page: int = 50,
+            page: int = 1,
+            account_id: str = "",
+        ) -> str:
+            """Zone 配下の DNS レコード一覧。
+
+            Args:
+              zone_id: 必須。 cloudflare_zones_list で取得
+              type: A / AAAA / CNAME / TXT / MX 等のフィルタ (省略可)
+              name_contains: レコード名の部分一致フィルタ (省略可)
+              per_page: 1-50
+              page: 1 始まり
+              account_id: Cloudflare アカウント ID (省略時は保管庫既定)
+            """
+            try:
+                body = {
+                    "zone_id": zone_id,
+                    "per_page": per_page,
+                    "page": page,
+                    "account_id": account_id,
+                }
+                if type:
+                    body["type"] = type
+                if name_contains:
+                    body["name_contains"] = name_contains
+                d = await _cf_post("/dns/list", body, timeout=30.0)
+                return _fmt_items("records", d.get("records", []),
+                                  ["id", "type", "name", "content",
+                                   "proxied", "ttl", "comment"])
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_dns_create(
+            zone_id: str,
+            type: str,
+            name: str,
+            content: str,
+            proxied: bool = True,
+            ttl: int = 1,
+            comment: str = "",
+            account_id: str = "",
+        ) -> str:
+            """DNS レコードを作成する。
+
+            Args:
+              zone_id: 必須
+              type: A / AAAA / CNAME / TXT 等
+              name: FQDN
+              content: レコード値 (A なら IP、 CNAME ならホスト名)
+              proxied: Cloudflare プロキシを通すか (default True)
+              ttl: 1=auto
+              comment: 任意のメモ
+              account_id: 省略可
+            """
+            try:
+                body = {
+                    "zone_id": zone_id,
+                    "type": type,
+                    "name": name,
+                    "content": content,
+                    "proxied": proxied,
+                    "ttl": ttl,
+                    "account_id": account_id,
+                }
+                if comment:
+                    body["comment"] = comment
+                d = await _cf_post("/dns/create", body, timeout=30.0)
+                rec = d.get("record", {})
+                return (
+                    "作成成功\nid: " + str(rec.get("id", "")) +
+                    "\nname: " + str(rec.get("name", "")) +
+                    "\ntype: " + str(rec.get("type", "")) +
+                    "\ncontent: " + str(rec.get("content", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_dns_update(
+            zone_id: str,
+            record_id: str,
+            type: str,
+            name: str,
+            content: str,
+            proxied: bool = True,
+            ttl: int = 1,
+            comment: str = "",
+            account_id: str = "",
+        ) -> str:
+            """DNS レコード更新 (全フィールド指定方式)。
+
+            Args:
+              zone_id: 必須
+              record_id: 必須 (cloudflare_dns_list の id)
+              type, name, content: 必須
+              proxied, ttl, comment, account_id: 省略可
+            """
+            try:
+                body = {
+                    "zone_id": zone_id,
+                    "record_id": record_id,
+                    "type": type,
+                    "name": name,
+                    "content": content,
+                    "proxied": proxied,
+                    "ttl": ttl,
+                    "account_id": account_id,
+                }
+                if comment:
+                    body["comment"] = comment
+                d = await _cf_post("/dns/update", body, timeout=30.0)
+                rec = d.get("record", {})
+                return (
+                    "更新成功\nid: " + str(rec.get("id", "")) +
+                    "\nname: " + str(rec.get("name", "")) +
+                    "\ncontent: " + str(rec.get("content", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_dns_delete(
+            zone_id: str,
+            record_id: str,
+            account_id: str = "",
+        ) -> str:
+            """DNS レコード削除 (冪等。 404 は "既に無い" として成功扱い)。"""
+            try:
+                d = await _cf_post(
+                    "/dns/delete",
+                    {"zone_id": zone_id, "record_id": record_id,
+                     "account_id": account_id},
+                    timeout=30.0,
+                )
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Tunnels (1)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_tunnels_list(
+            per_page: int = 50,
+            page: int = 1,
+            is_deleted: bool = False,
+            account_id: str = "",
+        ) -> str:
+            """Cloudflare Tunnel 一覧 (tunnel_id を調べるのに使う)。"""
+            try:
+                d = await _cf_post(
+                    "/tunnels/list",
+                    {"per_page": per_page, "page": page,
+                     "is_deleted": is_deleted, "account_id": account_id},
+                    timeout=30.0,
+                )
+                return _fmt_items("tunnels", d.get("tunnels", []),
+                                  ["id", "name", "status", "created_at",
+                                   "deleted_at"])
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Tunnel Routes (3) - WARP Private Networks
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_routes_list(
+            tunnel_id: str = "",
+            per_page: int = 100,
+            page: int = 1,
+            account_id: str = "",
+        ) -> str:
+            """WARP Private Network Routes 一覧 (CIDR → tunnel の対応)。
+
+            Args:
+              tunnel_id: 指定するとその tunnel のルートのみ (省略可)
+              per_page: 1-100
+              page: 1 始まり
+              account_id: 省略可
+            """
+            try:
+                body = {
+                    "per_page": per_page,
+                    "page": page,
+                    "account_id": account_id,
+                }
+                if tunnel_id:
+                    body["tunnel_id"] = tunnel_id
+                d = await _cf_post("/routes/list", body, timeout=30.0)
+                return _fmt_items("routes", d.get("routes", []),
+                                  ["id", "network", "tunnel_id", "comment",
+                                   "virtual_network_id", "deleted_at"])
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_routes_add(
+            network: str,
+            tunnel_id: str,
+            comment: str = "",
+            virtual_network_id: str = "",
+            account_id: str = "",
+        ) -> str:
+            """WARP Private Network ルート追加 (CIDR → tunnel)。
+
+            Args:
+              network: 必須。 CIDR 表記 (例: "203.0.113.10/32")
+              tunnel_id: 必須。 cloudflare_tunnels_list の id
+              comment: 任意
+              virtual_network_id: 省略時はデフォルト VN
+              account_id: 省略可
+            """
+            try:
+                body = {
+                    "network": network,
+                    "tunnel_id": tunnel_id,
+                    "account_id": account_id,
+                }
+                if comment:
+                    body["comment"] = comment
+                if virtual_network_id:
+                    body["virtual_network_id"] = virtual_network_id
+                d = await _cf_post("/routes/add", body, timeout=30.0)
+                r = d.get("route", {})
+                return (
+                    "追加成功\nid: " + str(r.get("id", "")) +
+                    "\nnetwork: " + str(r.get("network", "")) +
+                    "\ntunnel_id: " + str(r.get("tunnel_id", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_routes_delete(
+            route_id: str,
+            account_id: str = "",
+        ) -> str:
+            """WARP Private Network ルート削除 (冪等)。"""
+            try:
+                d = await _cf_post(
+                    "/routes/delete",
+                    {"route_id": route_id, "account_id": account_id},
+                    timeout=30.0,
+                )
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Zero Trust Access Apps (5)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_access_apps_list(
+            account_id: str = "",
+        ) -> str:
+            """Zero Trust Access アプリ一覧 (app_id, AUD タグ確認用)。"""
+            try:
+                d = await _cf_post(
+                    "/access-apps/list",
+                    {"account_id": account_id},
+                    timeout=30.0,
+                )
+                return _fmt_items("apps", d.get("apps", []),
+                                  ["id", "name", "domain", "type", "aud",
+                                   "session_duration"])
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_apps_get(
+            app_id: str,
+            account_id: str = "",
+        ) -> str:
+            """Access アプリの詳細 (AUD タグを含む)。
+
+            Args:
+              app_id: cloudflare_access_apps_list の id
+              account_id: 省略可
+            """
+            try:
+                d = await _cf_post(
+                    "/access-apps/get",
+                    {"app_id": app_id, "account_id": account_id},
+                    timeout=30.0,
+                )
+                app = d.get("app", {})
+                lines = [
+                    "id: " + str(app.get("id", "")),
+                    "name: " + str(app.get("name", "")),
+                    "domain: " + str(app.get("domain", "")),
+                    "type: " + str(app.get("type", "")),
+                    "aud: " + str(app.get("aud", "")),
+                    "session_duration: " + str(app.get("session_duration", "")),
+                    "allowed_idps: " + str(app.get("allowed_idps", [])),
+                    "auto_redirect_to_identity: " +
+                    str(app.get("auto_redirect_to_identity", False)),
+                    "created_at: " + str(app.get("created_at", "")),
+                    "updated_at: " + str(app.get("updated_at", "")),
+                ]
+                return "\n".join(lines)
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_apps_create(
+            name: str,
+            domain: str,
+            session_duration: str = "24h",
+            type: str = "self_hosted",
+            allowed_idps: str = "",
+            auto_redirect_to_identity: bool = False,
+            account_id: str = "",
+        ) -> str:
+            """Self-hosted Access アプリを作成する。
+
+            Args:
+              name: 表示名
+              domain: hostname (例: "admin.example.com")
+              session_duration: "24h" / "720h" 等 (default "24h")
+              type: default "self_hosted"
+              allowed_idps: idp UUID のカンマ区切り (省略可)
+              auto_redirect_to_identity: 省略時 False
+              account_id: 省略可
+            """
+            try:
+                body = {
+                    "name": name,
+                    "domain": domain,
+                    "type": type,
+                    "session_duration": session_duration,
+                    "auto_redirect_to_identity": auto_redirect_to_identity,
+                    "account_id": account_id,
+                }
+                if allowed_idps:
+                    body["allowed_idps"] = [
+                        s.strip() for s in allowed_idps.split(",") if s.strip()
+                    ]
+                d = await _cf_post("/access-apps/create", body, timeout=30.0)
+                app = d.get("app", {})
+                return (
+                    "作成成功\nid: " + str(app.get("id", "")) +
+                    "\nname: " + str(app.get("name", "")) +
+                    "\ndomain: " + str(app.get("domain", "")) +
+                    "\naud: " + str(app.get("aud", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_apps_update(
+            app_id: str,
+            name: str = "",
+            domain: str = "",
+            type: str = "",
+            session_duration: str = "",
+            allowed_idps: str = "",
+            account_id: str = "",
+        ) -> str:
+            """Access アプリ更新。 空文字のフィールドは変更しない。
+
+            Args:
+              app_id: 必須
+              name, domain, type, session_duration: 変更するものだけ
+              allowed_idps: idp UUID のカンマ区切り (変更時のみ)
+              account_id: 省略可
+            """
+            try:
+                body = {"app_id": app_id, "account_id": account_id}
+                if name:
+                    body["name"] = name
+                if domain:
+                    body["domain"] = domain
+                if type:
+                    body["type"] = type
+                if session_duration:
+                    body["session_duration"] = session_duration
+                if allowed_idps:
+                    body["allowed_idps"] = [
+                        s.strip() for s in allowed_idps.split(",") if s.strip()
+                    ]
+                d = await _cf_post("/access-apps/update", body, timeout=30.0)
+                app = d.get("app", {})
+                return "更新成功 id=" + str(app.get("id", ""))
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_apps_delete(
+            app_id: str,
+            account_id: str = "",
+        ) -> str:
+            """Access アプリ削除 (冪等)。"""
+            try:
+                d = await _cf_post(
+                    "/access-apps/delete",
+                    {"app_id": app_id, "account_id": account_id},
+                    timeout=30.0,
+                )
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # Zero Trust Access Policies (3)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_access_policies_list(
+            app_id: str,
+            account_id: str = "",
+        ) -> str:
+            """アプリに紐づく Access ポリシー一覧。"""
+            try:
+                d = await _cf_post(
+                    "/access-policies/list",
+                    {"app_id": app_id, "account_id": account_id},
+                    timeout=30.0,
+                )
+                return _fmt_items("policies", d.get("policies", []),
+                                  ["id", "name", "decision", "precedence",
+                                   "include", "require", "exclude"])
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_policies_create(
+            app_id: str,
+            name: str,
+            include_emails: str = "",
+            include_domains: str = "",
+            decision: str = "allow",
+            precedence: int = 1,
+            session_duration: str = "",
+            account_id: str = "",
+        ) -> str:
+            """アプリに Access ポリシーを追加する (単純な email / domain 用途)。
+
+            Args:
+              app_id: 必須
+              name: ポリシー名
+              include_emails: 許可メールのカンマ区切り
+                (例: "example-user@example.com,llm-username@example.com")
+              include_domains: 許可ドメインのカンマ区切り
+                (例: "example.com")
+              decision: "allow" / "deny" / "non_identity" / "bypass"
+                default "allow"
+              precedence: 評価順 (default 1)
+              session_duration: 省略可
+              account_id: 省略可
+
+            include_emails と include_domains を両方指定した場合は OR 評価
+            (Cloudflare の include は配列全体で OR)。
+            どちらも空なら 400。
+            """
+            try:
+                include = []
+                for s in include_emails.split(","):
+                    s = s.strip()
+                    if s:
+                        include.append({"email": {"email": s}})
+                for s in include_domains.split(","):
+                    s = s.strip()
+                    if s:
+                        include.append({"email_domain": {"domain": s}})
+                if not include:
+                    return "エラー: include_emails か include_domains の" \
+                           "少なくとも 1 つが必要"
+                body = {
+                    "app_id": app_id,
+                    "name": name,
+                    "decision": decision,
+                    "precedence": precedence,
+                    "include": include,
+                    "account_id": account_id,
+                }
+                if session_duration:
+                    body["session_duration"] = session_duration
+                d = await _cf_post(
+                    "/access-policies/create", body, timeout=30.0
+                )
+                pol = d.get("policy", {})
+                return (
+                    "作成成功\nid: " + str(pol.get("id", "")) +
+                    "\nname: " + str(pol.get("name", "")) +
+                    "\ndecision: " + str(pol.get("decision", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_access_policies_delete(
+            app_id: str,
+            policy_id: str,
+            account_id: str = "",
+        ) -> str:
+            """Access ポリシー削除 (冪等)。"""
+            try:
+                d = await _cf_post(
+                    "/access-policies/delete",
+                    {"app_id": app_id, "policy_id": policy_id,
+                     "account_id": account_id},
+                    timeout=30.0,
+                )
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)
+
+        # ==============================================================
+        # WARP Device Enrollment Permissions (3)
+        # ==============================================================
+        @mcp.tool()
+        async def cloudflare_device_enrollment_list(
+            account_id: str = "",
+        ) -> str:
+            """WARP enrollment ポリシー一覧 (誰が WARP に enroll できるか)。"""
+            try:
+                d = await _cf_post(
+                    "/device-enrollment-policies/list",
+                    {"account_id": account_id},
+                    timeout=30.0,
+                )
+                return _fmt_items("enrollment_policies",
+                                  d.get("policies", []),
+                                  ["id", "name", "decision", "precedence",
+                                   "include", "session_duration"])
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_device_enrollment_create(
+            name: str,
+            include_emails: str = "",
+            include_domains: str = "",
+            decision: str = "allow",
+            precedence: int = 1,
+            session_duration: str = "24h",
+            account_id: str = "",
+        ) -> str:
+            """WARP enrollment を許可するポリシーを作る。
+
+            Args:
+              name: 必須
+              include_emails: 許可メールのカンマ区切り
+              include_domains: 許可ドメインのカンマ区切り
+              decision: default "allow"
+              precedence: default 1
+              session_duration: default "24h"
+              account_id: 省略可
+
+            include_emails と include_domains を両方指定可。 どちらも空なら
+            エラー。
+            """
+            try:
+                include = []
+                for s in include_emails.split(","):
+                    s = s.strip()
+                    if s:
+                        include.append({"email": {"email": s}})
+                for s in include_domains.split(","):
+                    s = s.strip()
+                    if s:
+                        include.append({"email_domain": {"domain": s}})
+                if not include:
+                    return "エラー: include_emails か include_domains の" \
+                           "少なくとも 1 つが必要"
+                body = {
+                    "name": name,
+                    "decision": decision,
+                    "precedence": precedence,
+                    "session_duration": session_duration,
+                    "include": include,
+                    "account_id": account_id,
+                }
+                d = await _cf_post(
+                    "/device-enrollment-policies/create",
+                    body, timeout=30.0,
+                )
+                pol = d.get("policy", {})
+                return (
+                    "作成成功\nid: " + str(pol.get("id", "")) +
+                    "\nname: " + str(pol.get("name", "")) +
+                    "\ndecision: " + str(pol.get("decision", ""))
+                )
+            except Exception as e:
+                return _err(e)
+
+        @mcp.tool()
+        async def cloudflare_device_enrollment_delete(
+            policy_id: str,
+            account_id: str = "",
+        ) -> str:
+            """WARP enrollment ポリシー削除 (冪等)。"""
+            try:
+                d = await _cf_post(
+                    "/device-enrollment-policies/delete",
+                    {"policy_id": policy_id, "account_id": account_id},
+                    timeout=30.0,
+                )
+                if d.get("deleted"):
+                    return "削除成功 id=" + str(d.get("id", ""))
+                return "既に存在せず (" + str(d.get("note", "")) + ")"
+            except Exception as e:
+                return _err(e)

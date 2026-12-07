@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "rag-mcp-server",
+  "branch": "main",
+  "jobs": [
+    {
+      "name": "image",
+      "workdir": "hub/source/mcp",
+      "dockerfile": "Dockerfile",
+      "image_push": "registry.example.com/rag-mcp-server",
+      "cpu": "2",
+      "memory": "4Gi"
+    }
+  ]
+}

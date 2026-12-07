@@ -1,0 +1,33 @@
+[package]
+name = "secret-share"
+version = "0.1.0"
+edition = "2021"
+description = "OpenSpoke の秘密分散サービス (シャミアの秘密分散、窓口役と保管役)"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "fs"] }
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 保管役への依頼と TokenReview 用。TokenReview は Kubernetes API の CA を足して TLS で呼ぶ
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+futures = "0.3"
+# 窓口役 → 保管役の依頼の署名
+ed25519-dalek = "2"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+# 他クラスターの ServiceAccount token (OIDC JWT) の署名検証
+jsonwebtoken = { version = "9", default-features = false }
+# 断片の保管 (組み込みのキーバリュー保管、ファイル 1 つ)
+redb = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

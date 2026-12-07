@@ -1,0 +1,165 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-backend-kernel-linode-account
+  namespace: rag-company1
+data:
+  linode_account.py: |
+    """
+    linode_account.py
+    ====================================================================
+    Linode API Token Resolver
+    ====================================================================
+
+    Linode API v4 を叩くための Personal Access Token を保管庫から取得する。
+    Cloudflare (cloudflare_account.py) と対称の実装。
+
+    Linode のアカウント識別子は数値 ID のほか、 利用者がつけた任意の
+    識別名 (例 "default" / "intelligent") でも扱える。 本モジュールは
+    文字列 account_id を鍵にしてそのまま保管庫に問い合わせるだけで、
+    中身の形式には関与しない。 単一アカウント運用ならば空文字 ""
+    (env fallback) で足りる。
+
+    解決順:
+      1. account_id 指定あり + 保管庫に "org:linode:{account_id}" あり
+         → 保管庫 token
+      2. CREDENTIALS_BOOTSTRAP_MODE が 'bootstrap' かつ
+         env LINODE_API_TOKEN あり → env token
+      3. どれも無ければ RuntimeError
+
+    呼び出し側は resolve_linode_token(account_id=...) を呼び、
+    戻り値の LinodeCredentials dataclass を使う。
+    """
+
+    from __future__ import annotations
+
+    import logging
+    import os
+    from dataclasses import dataclass
+    from typing import Optional
+
+    logger = logging.getLogger(__name__)
+
+
+    DEFAULT_API_BASE = "https://api.linode.com/v4"
+
+
+    @dataclass
+    class LinodeCredentials:
+        """Linode API 呼び出しに必要な資格情報。"""
+
+        token: str
+        account_id: str
+        base_url: str = DEFAULT_API_BASE
+
+
+    def _fetch_token_from_store(account_id: str) -> Optional[str]:
+        """git_credentials.resolve_linode_token_for_account への橋渡し。
+
+        import は遅延で行う (git_credentials.py が同じプロセス空間に
+        subPath mount されている前提、 import 失敗時は None 返却)。
+        """
+        if not account_id:
+            return None
+        try:
+            from git_credentials import resolve_linode_token_for_account
+
+            return resolve_linode_token_for_account(account_id)
+        except Exception as _e:
+            logger.debug(
+                f"[LINODE_ACCOUNT] git_credentials import or call failed: {_e}"
+            )
+            return None
+
+
+    def _list_scope_ids_from_store() -> list:
+        """保管庫に登録済みの Linode scope_id 一覧を引く。
+
+        import は遅延。 呼び出し失敗時は空リスト (利用側は
+        自動選択を諦めて RuntimeError を投げる)。
+        """
+        try:
+            from git_credentials import list_linode_scope_ids
+
+            return list_linode_scope_ids() or []
+        except Exception as _e:
+            logger.debug(
+                f"[LINODE_ACCOUNT] git_credentials.list_linode_scope_ids "
+                f"import or call failed: {_e}"
+            )
+            return []
+
+
+    def resolve_linode_token(
+        account_id: str = "",
+        bootstrap_mode: Optional[str] = None,
+    ) -> LinodeCredentials:
+        """Linode API Token を解決する。
+
+        Args:
+            account_id: 保管庫内の識別名。 省略時は env LINODE_ACCOUNT_ID、
+                        それも空なら "default"。
+            bootstrap_mode: 'bootstrap' or 'strict' (省略時は env
+                            CREDENTIALS_BOOTSTRAP_MODE を参照、 既定 'strict')。
+
+        Returns:
+            LinodeCredentials (token + account_id + base_url)。
+
+        Raises:
+            RuntimeError: どの経路でも token を得られなかった場合。
+        """
+        account_id = (account_id or "").strip()
+        if not account_id:
+            account_id = (os.environ.get("LINODE_ACCOUNT_ID") or "").strip()
+
+        # 自動選択: 引数 account_id と env 両方が空のとき、 保管庫が
+        # 1 件のみならそれを使う。 複数件なら誤選択を避けるため明示指定を
+        # 要求する (将来 2 アカウント目を登録したときのガード)。
+        if not account_id:
+            scope_ids = _list_scope_ids_from_store()
+            if len(scope_ids) == 1:
+                account_id = scope_ids[0]
+                logger.info(
+                    f"[LINODE_ACCOUNT] account_id 未指定、 保管庫の唱一の "
+                    f"scope_id={account_id!r} を自動選択"
+                )
+            elif len(scope_ids) > 1:
+                raise RuntimeError(
+                    f"Linode の保管庫に複数のアカウントが登録されています "
+                    f"(候補: {scope_ids})。 account_id を明示指定してください"
+                )
+            # scope_ids == [] のときは account_id 空のまま次の段へ (env フォールバック
+            # か RuntimeError)
+
+        # 段 1: 保管庫
+        store_token = _fetch_token_from_store(account_id)
+        if store_token:
+            return LinodeCredentials(
+                token=store_token,
+                account_id=account_id,
+                base_url=DEFAULT_API_BASE,
+            )
+
+        # 段 2: env fallback (bootstrap モードのみ)
+        if bootstrap_mode is None:
+            bootstrap_mode = (
+                os.environ.get("CREDENTIALS_BOOTSTRAP_MODE") or "strict"
+            ).strip()
+
+        if bootstrap_mode == "bootstrap":
+            env_token = (os.environ.get("LINODE_API_TOKEN") or "").strip()
+            if env_token:
+                logger.warning(
+                    "[LINODE_ACCOUNT] 保管庫未登録なので env LINODE_API_TOKEN に "
+                    "フォールバック (bootstrap モード)"
+                )
+                return LinodeCredentials(
+                    token=env_token,
+                    account_id=account_id,
+                    base_url=DEFAULT_API_BASE,
+                )
+
+        raise RuntimeError(
+            f"Linode API Token not available: no token in git_credentials "
+            f"store (scope_id={account_id!r}), bootstrap_mode={bootstrap_mode!r}"
+        )
